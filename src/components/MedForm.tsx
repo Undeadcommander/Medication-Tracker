@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { applyScheduleEdit, makeSchedule, normalizeTimes } from '../../shared/schedule';
+import { applyScheduleEdit, makeSchedule, normalizeTimes, toDateKey } from '../../shared/schedule';
 import type { DoseLog, DrugInfo, Medication } from '../../shared/types';
 import { fetchDrugInfo, parseStrengthLabel } from '../lib/drugLookup';
 import { MED_COLORS, newId } from '../lib/store';
@@ -7,7 +7,7 @@ import { scheduleEditTime } from '../lib/doses';
 import { supplyOnHand } from '../lib/supply';
 import { MedicationNameInput } from './MedicationNameInput';
 import { Modal } from './Modal';
-import { ScheduleEditor } from './ScheduleEditor';
+import { restartDate, ScheduleEditor, type RestartDay } from './ScheduleEditor';
 
 interface Props {
   initial?: Medication;
@@ -51,6 +51,7 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
   );
   const [lookup, setLookup] = useState<'idle' | 'loading' | 'found' | 'none'>(initial?.drugInfo ? 'found' : 'idle');
   const [error, setError] = useState<string | null>(null);
+  const [restart, setRestart] = useState<RestartDay>('today');
   const lookupFor = useRef<string>(initial?.drugInfo ? initial.name.toLowerCase() : '');
   const abortRef = useRef<AbortController | null>(null);
 
@@ -102,8 +103,17 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
     if (s.preset === 'custom' && s.unit === 'week' && !s.weekdays?.length) return setError('Choose at least one day of the week.');
     if (s.endDate && s.endDate < s.startDate) return setError('The end date must be after the start date.');
     const edited = { ...s, times: s.useSpecificTimes ? normalizeTimes(s.times) : s.times };
-    // An edited rule applies from now on; earlier doses keep the rule they were logged against.
-    const schedule = initial ? applyScheduleEdit(initial.schedule, edited, scheduleEditTime(initial, logs)) : edited;
+    // An edited rule applies from now on (or from the day chosen); earlier doses keep the rule they
+    // were logged against.
+    let schedule = edited;
+    if (initial && scheduleOnly) {
+      const now = new Date();
+      const day = restartDate(restart, now);
+      const at = restart === 'tomorrow' ? day : scheduleEditTime(initial, logs, now, true);
+      schedule = applyScheduleEdit(initial.schedule, edited, at, toDateKey(day));
+    } else if (initial) {
+      schedule = applyScheduleEdit(initial.schedule, edited, scheduleEditTime(initial, logs));
+    }
     onSave({
       ...med,
       name,
@@ -142,7 +152,14 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
         }
       >
         <form id={`${uid}-form`} className="medform" onSubmit={submit} noValidate>
-          <ScheduleEditor value={med.schedule} savedStartDate={initial.schedule.startDate} lockStartDate onChange={(s) => set('schedule', s)} />
+          <ScheduleEditor
+            value={med.schedule}
+            savedStartDate={initial.schedule.startDate}
+            lockStartDate
+            restart={restart}
+            onRestartChange={setRestart}
+            onChange={(s) => set('schedule', s)}
+          />
           {errorAlert}
         </form>
       </Modal>

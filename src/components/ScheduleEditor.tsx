@@ -17,7 +17,17 @@ interface Props {
   savedStartDate?: string;
   /** Show the start date as text instead of a field (changing the schedule from now on). */
   lockStartDate?: boolean;
+  /** With lockStartDate: the day the new schedule (and its every-N-day count) starts. */
+  restart?: RestartDay;
+  onRestartChange?: (r: RestartDay) => void;
   onChange: (s: Schedule) => void;
+}
+
+export type RestartDay = 'today' | 'tomorrow';
+
+/** The local day `r` names, as a Date at midnight. */
+export function restartDate(r: RestartDay, now = new Date()): Date {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + (r === 'tomorrow' ? 1 : 0));
 }
 
 const PRESETS: { id: FrequencyPreset; hint: string }[] = [
@@ -43,7 +53,7 @@ function fitTimes(times: string[], count: number | undefined, preset: FrequencyP
   return out;
 }
 
-export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false, onChange }: Props) {
+export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false, restart, onRestartChange, onChange }: Props) {
   const uid = useId();
   const set = (patch: Partial<Schedule>) => onChange({ ...s, ...patch });
 
@@ -211,10 +221,36 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
         )}
       </div>
 
+      {lockStartDate && restart && onRestartChange && (
+        <div className="field">
+          <span className="field-label" id={`${uid}-restart`}>
+            New schedule starts
+          </span>
+          <div className="restart-grid" role="radiogroup" aria-labelledby={`${uid}-restart`}>
+            {(['today', 'tomorrow'] as const).map((r) => (
+              <label key={r} className={`preset ${restart === r ? 'selected' : ''}`}>
+                <input
+                  type="radio"
+                  name={`${uid}-restart`}
+                  value={r}
+                  checked={restart === r}
+                  onChange={() => onRestartChange(r)}
+                />
+                <span className="preset-title">{r === 'today' ? 'Today' : 'Tomorrow'}</span>
+                <span className="preset-hint">{formatDay(restartDate(r))}</span>
+              </label>
+            ))}
+          </div>
+          {(s.preset === 'every_other_day' || (s.preset === 'custom' && (s.interval ?? 1) > 1)) && (
+            <span className="field-hint">The {s.preset === 'every_other_day' ? 'every-other-day' : 'repeat'} count starts again on this day.</span>
+          )}
+        </div>
+      )}
+
       <div className="sched-dates">
         {lockStartDate ? (
           <div className="field">
-            <span className="field-label">Start date</span>
+            <span className="field-label">First started</span>
             <p className="sched-start-locked">{formatDay(fromDateKey(s.startDate))}</p>
           </div>
         ) : (
@@ -247,6 +283,7 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
 
       <p className="sched-summary" aria-live="polite">
         <strong>Summary:</strong> {describeSchedule(s)}
+        {lockStartDate && restart ? `, starting ${restart}` : ''}
       </p>
       {savedStartDate !== undefined &&
         (s.startDate > savedStartDate ? (
@@ -257,7 +294,9 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
         ) : (
           <p className="field-hint sched-edit-note">
             {lockStartDate
-              ? "Your new schedule starts now. Doses you've already logged and your adherence stay as they were."
+              ? restart === 'tomorrow'
+                ? "Today stays on your current schedule. Doses you've already logged and your adherence don't change."
+                : "Doses you've already logged, including today's, and your adherence don't change."
               : "Schedule changes apply from now on. Doses you've already logged and your adherence stay as they were, so there's no need to change the start date."}
           </p>
         ))}

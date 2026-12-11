@@ -158,7 +158,12 @@ export function MedDetail({ med, logs, now, onClose, onEdit, onChangeSchedule, o
           </div>
           <p className="muted">
             Starting {formatDay(fromDateKey(s.startDate))}
-            {s.past?.length ? ` · changed ${formatDay(new Date(s.past[s.past.length - 1].until))}` : ''}
+            {s.past?.length
+              ? (() => {
+                  const until = new Date(s.past[s.past.length - 1].until);
+                  return until > now ? ` · new schedule from ${formatDay(until)}` : ` · changed ${formatDay(until)}`;
+                })()
+              : ''}
             {s.endDate ? ` · ending ${formatDay(fromDateKey(s.endDate))}` : ''}
           </p>
           <label className="switch-row">

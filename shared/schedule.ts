@@ -399,6 +399,29 @@ function canonical(x: unknown): string {
   );
 }
 
+/** Sunday on or before a local day. */
+function weekSunday(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - d.getDay());
+}
+
+/** Do anchors `a` and `b` (local "YYYY-MM-DD") put `rule`'s doses on the same days? */
+function samePhase(rule: ScheduleRule, a: string, b: string): boolean {
+  const da = fromDateKey(a);
+  const db = fromDateKey(b);
+  const n = Math.max(1, Math.floor(rule.interval ?? 1));
+  switch (rule.preset) {
+    case 'daily':
+    case 'twice_daily':
+      return true;
+    case 'every_other_day':
+      return mod(daysBetween(da, db), 2) === 0;
+    case 'custom':
+      if ((rule.unit ?? 'day') === 'day') return mod(daysBetween(da, db), n) === 0;
+      // Weekly rules keep their weekdays: only which weeks are on can move.
+      return mod(Math.round(daysBetween(weekSunday(da), weekSunday(db)) / 7), n) === 0;
+  }
+}
+
 /**
  * The schedule after the user edits `prev` into `next`, with the new rule taking over at `at`
  * (normally now; see scheduleEditTime in src/lib/doses.ts for when it's a little earlier or later).
@@ -407,12 +430,18 @@ function canonical(x: unknown): string {
  * every-N-day/week rhythm counts from the day of the change, or from the start date if the user
  * moved it. An edit that never took effect (it's replaced from before it was made, e.g. a wrong
  * time fixed right away) is dropped rather than kept as history.
+ *
+ * `restartOn` (local "YYYY-MM-DD", normally the day of `at`) restarts the cadence that day, as when
+ * a prescription changes: every other day from then on, even if the rule itself is unchanged.
  */
-export function applyScheduleEdit(prev: Schedule, next: Schedule, at = new Date()): Schedule {
+export function applyScheduleEdit(prev: Schedule, next: Schedule, at = new Date(), restartOn?: string): Schedule {
   const startMoved = next.startDate !== prev.startDate;
   const prevPast = prev.past ?? [];
+  // A restart that leaves every dose on the same days changes nothing.
+  const restarts = (rule: ScheduleRule) =>
+    restartOn !== undefined && !startMoved && !samePhase(rule, rule.rhythmStart ?? prev.startDate, restartOn);
 
-  if (sameRule(prev, next) && !startMoved) {
+  if (sameRule(prev, next) && !startMoved && !restarts(prev)) {
     // Only how the same doses are stored, or the end date, changed.
     const out = buildSchedule(next, prev.rhythmStart, prevPast);
     return canonical(out) === canonical(prev) ? prev : out;
@@ -425,17 +454,28 @@ export function applyScheduleEdit(prev: Schedule, next: Schedule, at = new Date(
     const { until: _until, ...rule } = past.pop()!;
     base = rule;
   }
-  if (sameRule(base, next) && !startMoved) return buildSchedule(next, base.rhythmStart, past);
+  if (sameRule(base, next) && !startMoved && !restarts(base)) return buildSchedule(next, base.rhythmStart, past);
 
   // No dose of the old rule came due before `at`: there's no history to keep, so just replace it.
   if (!past.length) {
     const old = buildSchedule({ ...prev, ...base }, base.rhythmStart, []);
     const first = nextOccurrence(old, new Date(fromDateKey(old.startDate).getTime() - 1));
     const started = first ? first.getTime() < at.getTime() : old.startDate < toDateKey(at);
-    if (!started) return buildSchedule(next, undefined, []);
+    if (!started) {
+      // Nothing has happened yet: a restart after the start date still counts from the day chosen.
+      const anchor = restartOn !== undefined && !startMoved && restartOn > next.startDate ? restartOn : undefined;
+      return buildSchedule(next, anchor, []);
+    }
   }
   past.push({ ...base, rhythmStart: base.rhythmStart ?? prev.startDate, until: at.toISOString() });
-  // A moved start date anchors the cadence; otherwise a new rhythm counts from the day of the change.
-  const rhythmStart = startMoved ? undefined : sameRhythm(base, next) ? base.rhythmStart : toDateKey(at);
+  // A moved start date anchors the cadence; a restart counts from the day chosen; otherwise a new
+  // rhythm counts from the day of the change and an unchanged one keeps its days.
+  const rhythmStart = startMoved
+    ? undefined
+    : restartOn !== undefined
+      ? restartOn
+      : sameRhythm(base, next)
+        ? base.rhythmStart
+        : toDateKey(at);
   return buildSchedule(next, rhythmStart, past);
 }

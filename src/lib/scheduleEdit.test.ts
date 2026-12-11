@@ -99,3 +99,24 @@ describe('when an edit takes over (scheduleEditTime)', () => {
     expect(fixed.past).toHaveLength(1);
   });
 });
+
+describe('restarting today (scheduleEditTime with restartToday)', () => {
+  const eod = (): Schedule => ({ ...makeSchedule('every_other_day', '2026-01-01'), useSpecificTimes: true, times: ['09:00'] });
+
+  it('starts from the beginning of today when nothing is logged today', () => {
+    // Jan 10 is an off day for every other day from Jan 1.
+    expect(scheduleEditTime(med(eod()), [], d(2026, 1, 10, 15), true).getTime()).toBe(d(2026, 1, 10).getTime());
+  });
+
+  it("keeps a dose already logged today on the old schedule", () => {
+    const logs = takeAll(eod(), d(2026, 1, 9), d(2026, 1, 9, 10));
+    const at = scheduleEditTime(med(eod()), logs, d(2026, 1, 9, 15), true);
+    expect(at.getTime()).toBe(d(2026, 1, 9, 9).getTime() + 1);
+  });
+
+  it("gives today a dose to log after restarting on an off day", () => {
+    const now = d(2026, 1, 10, 10);
+    const s = applyScheduleEdit(eod(), eod(), scheduleEditTime(med(eod()), [], now, true), '2026-01-10');
+    expect(dosesForDay([med(s)], [], now, now).map((x) => [x.at.getHours(), x.status])).toEqual([[9, 'due']]);
+  });
+});

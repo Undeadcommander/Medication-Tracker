@@ -262,3 +262,58 @@ describe('editing a schedule keeps its history', () => {
     expect(isDueOn(next, d(2026, 1, 12))).toBe(true); // Mon
   });
 });
+
+describe('restarting a schedule on a chosen day', () => {
+  const days = (occ: Date[]) => occ.map((o) => o.getDate());
+  // Every other day from Jan 1: doses on odd dates, at 9:00.
+  const eod = (): Schedule => ({ ...makeSchedule('every_other_day', '2026-01-01'), useSpecificTimes: true, times: ['09:00'] });
+  const range = (s: Schedule) => days(occurrencesBetween(s, d(2026, 1, 5), d(2026, 1, 17)));
+
+  it('restarts an unchanged every-other-day rule today, on what was an off day', () => {
+    // Jan 10 (off day) at 3 PM, nothing logged today: the change covers the whole day.
+    const next = applyScheduleEdit(eod(), eod(), d(2026, 1, 10), '2026-01-10');
+    expect(next.startDate).toBe('2026-01-01');
+    expect(next.rhythmStart).toBe('2026-01-10');
+    expect(range(next)).toEqual([5, 7, 9, 10, 12, 14, 16]);
+  });
+
+  it('restarts tomorrow, leaving today on the old schedule', () => {
+    // Jan 9 (an on day) at noon, restart Jan 10.
+    const next = applyScheduleEdit(eod(), eod(), d(2026, 1, 10), '2026-01-10');
+    expect(range(next)).toEqual([5, 7, 9, 10, 12, 14, 16]);
+    expect(nextOccurrence(next, d(2026, 1, 9, 12))?.getTime()).toBe(d(2026, 1, 10, 9).getTime());
+  });
+
+  it("keeps today's logged dose and counts on from today when switching daily to every other day", () => {
+    const daily: Schedule = { ...eod(), preset: 'daily' };
+    // Today's 9:00 dose was taken, so the change takes over just after it.
+    const next = applyScheduleEdit(daily, eod(), new Date(d(2026, 1, 9, 9).getTime() + 1), '2026-01-09');
+    expect(range(next)).toEqual([5, 6, 7, 8, 9, 11, 13, 15]);
+  });
+
+  it('a restart that keeps every dose on the same days changes nothing', () => {
+    const s = eod();
+    expect(applyScheduleEdit(s, eod(), d(2026, 1, 11), '2026-01-11')).toBe(s);
+  });
+
+  it('choosing today after choosing tomorrow replaces the pending change', () => {
+    const s = eod();
+    // On Jan 10: first "tomorrow" (Jan 11 is already an on day; change the time to make it a real edit)...
+    const later = applyScheduleEdit(s, { ...eod(), times: ['08:00'] }, d(2026, 1, 11), '2026-01-11');
+    expect(later.past).toHaveLength(1);
+    // ...then "today" instead.
+    const now = applyScheduleEdit(later, { ...eod(), times: ['08:00'] }, d(2026, 1, 10), '2026-01-10');
+    expect(now.past).toHaveLength(1);
+    expect(now.rhythmStart).toBe('2026-01-10');
+    expect(range(now)).toEqual([5, 7, 9, 10, 12, 14, 16]);
+    expect(occurrencesOn(now, d(2026, 1, 10))[0].getHours()).toBe(8);
+  });
+
+  it('a weekly rule restarts which weeks are on, not its weekdays', () => {
+    const biweekly: Schedule = { ...makeSchedule('custom', '2026-01-05'), unit: 'week', interval: 2, weekdays: [1] }; // Mondays, every 2 weeks
+    const mondays = (s: Schedule) => days(occurrencesBetween(s, d(2026, 1, 1), d(2026, 2, 1)));
+    expect(mondays(biweekly)).toEqual([5, 19]);
+    const next = applyScheduleEdit(biweekly, biweekly, d(2026, 1, 12), '2026-01-12');
+    expect(mondays(next)).toEqual([5, 12, 26]);
+  });
+});

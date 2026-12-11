@@ -89,9 +89,11 @@ export function nextDoseFor(med: Medication, logs: DoseLog[], now = new Date()):
  * not logged and not yet missed goes to the new rule, so moving a late dose (or fixing a wrong time
  * just saved) moves today's dose too instead of leaving it behind.
  */
-export function scheduleEditTime(med: Medication, logs: DoseLog[], now = new Date()): Date {
+export function scheduleEditTime(med: Medication, logs: DoseLog[], now = new Date(), restartToday = false): Date {
   const today = dosesForDay([med], logs, now, now);
-  let t = now.getTime();
+  // Restarting today: every dose today not yet logged follows the new schedule, even if its time has
+  // passed (a dose the old schedule didn't have today, now due, is one the user means to take).
+  let t = restartToday ? new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() : now.getTime();
   for (const d of today) if (d.status === 'due' && d.at.getTime() < t) t = d.at.getTime();
   for (const d of today) {
     if ((d.status === 'taken' || d.status === 'skipped') && d.at.getTime() >= t) t = d.at.getTime() + 1;
