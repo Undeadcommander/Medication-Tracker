@@ -4,15 +4,19 @@ import {
   describeSchedule,
   effectiveTimes,
   formatTime12,
+  fromDateKey,
   PRESET_LABELS,
   WEEKDAY_SHORT,
 } from '../../shared/schedule';
+import { formatDay } from '../lib/doses';
 import type { FrequencyPreset, RepeatUnit, Schedule } from '../../shared/types';
 
 interface Props {
   value: Schedule;
   /** The start date saved before this edit, when editing an existing medication. */
   savedStartDate?: string;
+  /** Show the start date as text instead of a field (changing the schedule from now on). */
+  lockStartDate?: boolean;
   onChange: (s: Schedule) => void;
 }
 
@@ -39,7 +43,7 @@ function fitTimes(times: string[], count: number | undefined, preset: FrequencyP
   return out;
 }
 
-export function ScheduleEditor({ value: s, savedStartDate, onChange }: Props) {
+export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false, onChange }: Props) {
   const uid = useId();
   const set = (patch: Partial<Schedule>) => onChange({ ...s, ...patch });
 
@@ -208,17 +212,24 @@ export function ScheduleEditor({ value: s, savedStartDate, onChange }: Props) {
       </div>
 
       <div className="sched-dates">
-        <div className="field">
-          <label htmlFor={`${uid}-start`}>Start date</label>
-          <input
-            id={`${uid}-start`}
-            className="input"
-            type="date"
-            value={s.startDate}
-            required
-            onChange={(e) => e.target.value && set({ startDate: e.target.value })}
-          />
-        </div>
+        {lockStartDate ? (
+          <div className="field">
+            <span className="field-label">Start date</span>
+            <p className="sched-start-locked">{formatDay(fromDateKey(s.startDate))}</p>
+          </div>
+        ) : (
+          <div className="field">
+            <label htmlFor={`${uid}-start`}>Start date</label>
+            <input
+              id={`${uid}-start`}
+              className="input"
+              type="date"
+              value={s.startDate}
+              required
+              onChange={(e) => e.target.value && set({ startDate: e.target.value })}
+            />
+          </div>
+        )}
         <div className="field">
           <label htmlFor={`${uid}-end`}>
             End date <span className="muted">(optional)</span>
@@ -245,8 +256,9 @@ export function ScheduleEditor({ value: s, savedStartDate, onChange }: Props) {
           </p>
         ) : (
           <p className="field-hint sched-edit-note">
-            Schedule changes apply from now on. Doses you've already logged and your adherence stay as they were, so
-            there's no need to change the start date.
+            {lockStartDate
+              ? "Your new schedule starts now. Doses you've already logged and your adherence stay as they were."
+              : "Schedule changes apply from now on. Doses you've already logged and your adherence stay as they were, so there's no need to change the start date."}
           </p>
         ))}
     </fieldset>

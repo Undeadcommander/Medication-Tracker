@@ -11,6 +11,8 @@ interface Props {
   now: Date;
   onClose: () => void;
   onEdit: () => void;
+  /** Open the "Change schedule" dialog. */
+  onChangeSchedule: () => void;
   onDelete: () => void;
   onToggleNotifications: (on: boolean) => void;
   onLog: (key: string, status: DoseStatus) => void;
@@ -27,7 +29,7 @@ function Section({ title, text, defaultOpen = false }: { title: string; text?: s
   );
 }
 
-export function MedDetail({ med, logs, now, onClose, onEdit, onDelete, onToggleNotifications, onLog, onUndo }: Props) {
+export function MedDetail({ med, logs, now, onClose, onEdit, onChangeSchedule, onDelete, onToggleNotifications, onLog, onUndo }: Props) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const info = med.drugInfo;
   // These scan schedule occurrences and the log index; only redo them when their inputs change.
@@ -134,7 +136,12 @@ export function MedDetail({ med, logs, now, onClose, onEdit, onDelete, onToggleN
           </div>
         </div>
 
-        <h3 className="detail-h">Schedule</h3>
+        <div className="detail-h-row">
+          <h3 className="detail-h">Schedule</h3>
+          <button type="button" className="btn btn-sm" onClick={onChangeSchedule}>
+            Change schedule
+          </button>
+        </div>
         <div className="detail-schedule">
           <p>{describeSchedule(s)}</p>
           <div className="detail-times">

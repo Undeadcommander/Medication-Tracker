@@ -55,6 +55,7 @@ import { mergeAppData } from './lib/vault';
 type Dialog =
   | { kind: 'add' }
   | { kind: 'edit'; id: string }
+  | { kind: 'schedule'; id: string }
   | { kind: 'detail'; id: string }
   | { kind: 'notifications' }
   | { kind: 'vault' }
@@ -617,7 +618,7 @@ function Tracker({
 
   const findMed = (id: string) => data.medications.find((m) => m.id === id);
   const detailMed = dialog?.kind === 'detail' ? findMed(dialog.id) : undefined;
-  const editMed = dialog?.kind === 'edit' ? findMed(dialog.id) : undefined;
+  const editMed = dialog?.kind === 'edit' || dialog?.kind === 'schedule' ? findMed(dialog.id) : undefined;
 
   // index.html paints this greeting (and the header, and "Loading…") before the app starts: keep it in step.
   const greeting = (() => {
@@ -930,7 +931,9 @@ function Tracker({
           )}
           {editMed && (
             <MedForm
+              key={dialog?.kind}
               initial={editMed}
+              scheduleOnly={dialog?.kind === 'schedule'}
               logs={data.doseLogs}
               existingCount={data.medications.length}
               onSave={onSave}
@@ -944,6 +947,7 @@ function Tracker({
               now={now}
               onClose={() => setDialog(null)}
               onEdit={() => setDialog({ kind: 'edit', id: detailMed.id })}
+              onChangeSchedule={() => setDialog({ kind: 'schedule', id: detailMed.id })}
               onDelete={() => {
                 deleteMedication(detailMed.id);
                 setDialog(null);

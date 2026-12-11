@@ -17,6 +17,8 @@ interface Props {
   /** `supplyShownAs`: the on-hand count the form opened with (a different value is a new count). */
   onSave: (med: Medication, supplyShownAs?: number) => void;
   onClose: () => void;
+  /** Show only the schedule (frequency, times, end date): the "Change schedule" dialog. Needs `initial`. */
+  scheduleOnly?: boolean;
 }
 
 const FORMS = ['Tablet', 'Capsule', 'Extended-release tablet', 'Liquid', 'Suspension', 'Injection', 'Inhaler', 'Patch', 'Cream', 'Drops', 'Spray', 'Other'];
@@ -40,7 +42,7 @@ function hasUsefulInfo(info: DrugInfo): boolean {
   return Boolean(info.rxcui || info.genericName || info.purpose || info.indications);
 }
 
-export function MedForm({ initial, logs, existingCount, onSave, onClose }: Props) {
+export function MedForm({ initial, logs, existingCount, onSave, onClose, scheduleOnly = false }: Props) {
   const uid = useId();
   // The supply field shows (and saves) what's on hand now, not the stored baseline count.
   const [shownSupply] = useState(() => (initial ? supplyOnHand(initial, logs) : undefined));
@@ -115,6 +117,37 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose }: Props
   };
 
   const info = med.drugInfo;
+
+  const errorAlert = error && (
+    <div className="alert alert-error" role="alert">
+      {error}
+    </div>
+  );
+
+  if (scheduleOnly && initial) {
+    return (
+      <Modal
+        title={`Change schedule: ${initial.name}`}
+        onClose={onClose}
+        maxWidth={720}
+        footer={
+          <>
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" form={`${uid}-form`} className="btn btn-primary">
+              Save schedule
+            </button>
+          </>
+        }
+      >
+        <form id={`${uid}-form`} className="medform" onSubmit={submit} noValidate>
+          <ScheduleEditor value={med.schedule} savedStartDate={initial.schedule.startDate} lockStartDate onChange={(s) => set('schedule', s)} />
+          {errorAlert}
+        </form>
+      </Modal>
+    );
+  }
 
   return (
     <Modal
@@ -332,11 +365,7 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose }: Props
           </div>
         </details>
 
-        {error && (
-          <div className="alert alert-error" role="alert">
-            {error}
-          </div>
-        )}
+        {errorAlert}
       </form>
     </Modal>
   );
