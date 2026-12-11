@@ -49,6 +49,24 @@ function regroup(prev: { logs: DoseLog[]; byMed: Map<string, DoseLog[]> }, logs:
   return m;
 }
 
+/**
+ * Note that `logs` is `groups` one after another, each holding one medication's logs (as they're
+ * stored on this device), so grouping it on launch doesn't walk a year of history again.
+ */
+export function primeLogsByMed(logs: DoseLog[], groups: DoseLog[][]): void {
+  const m = new Map<string, DoseLog[]>();
+  for (const g of groups) {
+    if (!g.length) continue;
+    const id = g[0].medId;
+    // Not as expected (two records for one medication, or a record mixing medications): leave it
+    // to be grouped the usual way.
+    if (m.has(id) || g.some((l) => l.medId !== id)) return;
+    m.set(id, g);
+  }
+  byMedCache.set(logs, m);
+  if (m.size > 1) lastGrouping = { logs, byMed: m };
+}
+
 /** Dose logs grouped by medication (once per log array, derived from the previous one when it can be). */
 export function logsByMed(logs: DoseLog[]): Map<string, DoseLog[]> {
   let m = byMedCache.get(logs);

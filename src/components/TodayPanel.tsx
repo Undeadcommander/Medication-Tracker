@@ -74,7 +74,8 @@ export const TodayPanel = memo(function TodayPanel({ meds, logs, now, onLog, onU
         </span>
       </div>
       <div className="today-bar" aria-hidden>
-        <span style={{ width: `${(done / doses.length) * 100}%` }} />
+        {/* Slid in rather than resized, so it animates without a layout every frame. */}
+        <span style={{ transform: `translateX(${(done / doses.length) * 100 - 100}%)` }} />
       </div>
       <ul className="today-list">
         {doses.map((d) => (

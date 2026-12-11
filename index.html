@@ -11,9 +11,77 @@
     <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icons/icon-192.png" />
     <title>Dosely</title>
+    <!-- Which first screen to paint before the app starts (see #root): the app's, for someone signed in. -->
+    <script>
+      try {
+        if (localStorage.getItem('medtracker.session')) document.documentElement.classList.add('boot-returning');
+      } catch (e) {}
+    </script>
+    <style>
+      html:not(.boot-returning) .boot-app,
+      .boot-returning .boot-signin {
+        display: none !important;
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <!--
+      Painted as soon as the page arrives, with the app's own styles, and replaced when the app starts:
+      the sign-in screen as it first shows (SignInScreen, still loading), or the app's header while
+      the medications load (App). Nothing here works yet, so it's all disabled. Keep in step with
+      those, so nothing moves when the app takes over.
+    -->
+    <div id="root">
+      <main class="signin boot-signin">
+        <div class="signin-card card">
+          <img src="/icons/icon.svg" alt="" width="64" height="64" class="signin-logo" />
+          <h1>Dosely</h1>
+          <p class="muted">Keep track of your medications, schedules and reminders, all in one place.</p>
+          <button type="button" class="btn google-btn" disabled aria-busy="true">
+            <span class="spinner" aria-hidden="true"></span>Loading…
+          </button>
+          <div class="signin-divider"><span>or</span></div>
+          <button type="button" class="btn btn-ghost" disabled>Continue without an account</button>
+          <p class="signin-privacy muted">
+            Sign in with Google to sync your medications across your devices. Only your account can read them.
+            Without an account, everything stays on this device.
+          </p>
+          <p class="signin-diag muted">Build&nbsp;</p>
+        </div>
+      </main>
+      <div class="app boot-app">
+        <header class="topbar">
+          <div class="brand">
+            <img src="/icons/icon.svg" alt="" width="32" height="32" />
+            <span>Dosely</span>
+          </div>
+          <!-- Holds the header's height for its buttons. -->
+          <div class="topbar-actions" aria-hidden="true" style="visibility: hidden">
+            <span class="account-button"><span class="avatar" style="width: 36px; height: 36px"></span></span>
+          </div>
+        </header>
+        <main class="content">
+          <div class="page-head">
+            <h1 id="boot-greeting">&nbsp;</h1>
+            <p class="muted" id="boot-date">&nbsp;</p>
+          </div>
+          <p class="sync-note" role="status"><span class="spinner" aria-hidden="true"></span>Loading…</p>
+        </main>
+      </div>
+    </div>
+    <script>
+      // The greeting and date, as App shows them.
+      try {
+        var bootSession = JSON.parse(localStorage.getItem('medtracker.session') || 'null');
+        var bootNow = new Date();
+        var bootHour = bootNow.getHours();
+        var bootPart = bootHour < 12 ? 'Good morning' : bootHour < 18 ? 'Good afternoon' : 'Good evening';
+        var bootFirst =
+          bootSession && bootSession.provider === 'google' && typeof bootSession.name === 'string' ? bootSession.name.split(' ')[0] : '';
+        document.getElementById('boot-greeting').textContent = bootFirst ? bootPart + ', ' + bootFirst : bootPart;
+        document.getElementById('boot-date').textContent = bootNow.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+      } catch (e) {}
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

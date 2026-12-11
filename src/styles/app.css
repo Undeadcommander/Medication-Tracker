@@ -294,7 +294,7 @@
   height: 100%;
   background: var(--primary);
   border-radius: inherit;
-  transition: width 0.3s;
+  transition: transform 0.3s;
 }
 .today-list {
   list-style: none;
@@ -883,8 +883,12 @@
   flex-direction: column;
   gap: 8px;
 }
-.sched-times .field-hint {
+.sched-times .field-hint,
+.sched-edit-note {
   margin: 0;
+}
+.sched-edit-warn {
+  color: var(--warning);
 }
 .time-list {
   display: flex;

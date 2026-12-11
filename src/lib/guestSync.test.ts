@@ -47,7 +47,7 @@ vi.mock('./session', () => ({
     return true;
   }),
 }));
-vi.mock('./drugLookup', () => ({ clearDrugInfoCache: vi.fn(() => void calls.push('clearDrugInfoCache')) }));
+vi.mock('./drugCache', () => ({ clearDrugInfoCache: vi.fn(() => void calls.push('clearDrugInfoCache')) }));
 
 const storage = new Map<string, string>();
 vi.stubGlobal('localStorage', {

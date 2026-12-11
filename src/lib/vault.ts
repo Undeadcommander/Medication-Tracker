@@ -7,7 +7,7 @@
  * No data, passphrase, or key ever leaves the device, and nothing here is logged.
  */
 import type { ZxcvbnResult } from '@zxcvbn-ts/core';
-import type { AppData, DoseLog, DrugInfo, Medication, Schedule } from '../../shared/types';
+import type { AppData, DoseLog, DrugInfo, Medication, PastScheduleRule, Schedule, ScheduleRule } from '../../shared/types';
 import { MED_FIELD_GROUPS, mergeMed } from './supply';
 
 export type VaultErrorCode = 'invalid-file' | 'unsupported-version' | 'wrong-passphrase' | 'invalid-data';
@@ -337,28 +337,44 @@ function dateOnly(x: unknown, path: string): string {
   return s;
 }
 
-function validateSchedule(x: unknown, path: string): Schedule {
-  const o = obj(x, path);
+/** Edits a schedule keeps (see applyScheduleEdit); well past what anyone makes by hand. */
+const MAX_PAST_RULES = 500;
+
+function validateRule(o: Record<string, unknown>, path: string, startDate?: string): ScheduleRule {
   const preset = oneOf(o.preset, `${path}.preset`, ['daily', 'twice_daily', 'every_other_day', 'custom'] as const);
   const times = arr(o.times, `${path}.times`, 48).map((t, i) => {
     const s = str(t, `${path}.times[${i}]`, 5);
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(s)) bad(`${path}.times[${i}]`, 'must be a time like 08:30');
     return s;
   });
-  const schedule: Schedule = {
-    preset,
-    useSpecificTimes: bool(o.useSpecificTimes, `${path}.useSpecificTimes`),
-    times,
-    startDate: dateOnly(o.startDate, `${path}.startDate`),
-  };
-  if (o.interval !== undefined) schedule.interval = num(o.interval, `${path}.interval`, 1, 365, true);
-  if (o.unit !== undefined) schedule.unit = oneOf(o.unit, `${path}.unit`, ['day', 'week'] as const);
+  const rule: ScheduleRule = { preset, useSpecificTimes: bool(o.useSpecificTimes, `${path}.useSpecificTimes`), times };
+  // Key order as older versions wrote it (startDate after times), so stored data serializes the same.
+  if (startDate !== undefined) (rule as Schedule).startDate = startDate;
+  if (o.interval !== undefined) rule.interval = num(o.interval, `${path}.interval`, 1, 365, true);
+  if (o.unit !== undefined) rule.unit = oneOf(o.unit, `${path}.unit`, ['day', 'week'] as const);
   if (o.weekdays !== undefined) {
-    schedule.weekdays = arr(o.weekdays, `${path}.weekdays`, 7).map((d, i) =>
+    rule.weekdays = arr(o.weekdays, `${path}.weekdays`, 7).map((d, i) =>
       num(d, `${path}.weekdays[${i}]`, 0, 6, true),
     );
   }
+  if (o.rhythmStart !== undefined) rule.rhythmStart = dateOnly(o.rhythmStart, `${path}.rhythmStart`);
+  return rule;
+}
+
+function validateSchedule(x: unknown, path: string): Schedule {
+  const o = obj(x, path);
+  const schedule = validateRule(o, path, dateOnly(o.startDate, `${path}.startDate`)) as Schedule;
   if (o.endDate !== undefined) schedule.endDate = dateOnly(o.endDate, `${path}.endDate`);
+  if (o.past !== undefined) {
+    const past = arr(o.past, `${path}.past`, MAX_PAST_RULES).map((p, i): PastScheduleRule => {
+      const pp = `${path}.past[${i}]`;
+      const po = obj(p, pp);
+      return { ...validateRule(po, pp), until: isoTimestamp(po.until, `${pp}.until`) };
+    });
+    // The schedule engine walks these in time order.
+    past.sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+    if (past.length) schedule.past = past;
+  }
   return schedule;
 }
 

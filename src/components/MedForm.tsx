@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { makeSchedule, normalizeTimes } from '../../shared/schedule';
+import { applyScheduleEdit, makeSchedule, normalizeTimes } from '../../shared/schedule';
 import type { DoseLog, DrugInfo, Medication } from '../../shared/types';
 import { fetchDrugInfo, parseStrengthLabel } from '../lib/drugLookup';
 import { MED_COLORS, newId } from '../lib/store';
+import { scheduleEditTime } from '../lib/doses';
 import { supplyOnHand } from '../lib/supply';
 import { MedicationNameInput } from './MedicationNameInput';
 import { Modal } from './Modal';
@@ -98,7 +99,9 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose }: Props
     }
     if (s.preset === 'custom' && s.unit === 'week' && !s.weekdays?.length) return setError('Choose at least one day of the week.');
     if (s.endDate && s.endDate < s.startDate) return setError('The end date must be after the start date.');
-    const schedule = { ...s, times: s.useSpecificTimes ? normalizeTimes(s.times) : s.times };
+    const edited = { ...s, times: s.useSpecificTimes ? normalizeTimes(s.times) : s.times };
+    // An edited rule applies from now on; earlier doses keep the rule they were logged against.
+    const schedule = initial ? applyScheduleEdit(initial.schedule, edited, scheduleEditTime(initial, logs)) : edited;
     onSave({
       ...med,
       name,
@@ -230,7 +233,11 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose }: Props
           />
         </div>
 
-        <ScheduleEditor value={med.schedule} onChange={(s) => set('schedule', s)} />
+        <ScheduleEditor
+          value={med.schedule}
+          savedStartDate={initial?.schedule.startDate}
+          onChange={(s) => set('schedule', s)}
+        />
 
         <label className="switch-row notify-row">
           <input

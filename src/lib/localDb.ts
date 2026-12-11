@@ -6,7 +6,7 @@
 // and the encrypted copy of a locked account's data (see localSeal.ts).
 import type { AppData, DoseLog, Medication } from '../../shared/types';
 import { diffById } from './arrayDiff';
-import { mergeMed } from './supply';
+import { mergeMed, primeLogsByMed } from './supply';
 
 /** Two versions of one log: the newer action wins (ties: the second). */
 const newerLog = (a: DoseLog, b: DoseLog) => (Date.parse(a.loggedAt) > Date.parse(b.loggedAt) ? a : b);
@@ -127,7 +127,9 @@ async function readAccount(tx: IDBTransaction, userId: string): Promise<AppData>
     getAll<Medication>(tx.objectStore(MEDS), userId),
     getAll<DoseLog[]>(tx.objectStore(LOGS), userId),
   ]);
-  return { version: 1, medications, doseLogs: perMed.flat() };
+  const doseLogs = perMed.flat();
+  primeLogsByMed(doseLogs, perMed);
+  return { version: 1, medications, doseLogs };
 }
 
 export async function loadAccount(userId: string): Promise<AppData> {

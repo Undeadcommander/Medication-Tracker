@@ -97,6 +97,42 @@ function dataChannel(): BroadcastChannel | null {
   return channel;
 }
 
+/** A guest's data, loaded while the app starts up (see preloadLaunchData). */
+let launchLoad: {
+  userId: string;
+  result: ReturnType<typeof loadForUser>;
+  /** Other tabs' edits that arrived before the app was listening for them. */
+  messages: TabMessage[];
+  stop: () => void;
+} | null = null;
+
+/**
+ * Start loading a guest's data before React renders (from main.tsx), so it's ready, or nearly,
+ * when the app asks for it instead of only starting then. Only for a guest: a signed-in account's
+ * load depends on its sync state, which isn't known yet.
+ */
+export function preloadLaunchData(userId: string): void {
+  if (launchLoad || userId !== 'guest') return;
+  const messages: TabMessage[] = [];
+  const ch = dataChannel();
+  const onMessage = (e: MessageEvent<TabMessage>) => {
+    const msg = e.data;
+    if (msg && msg.userId === userId && msg.from !== tabId) messages.push(msg);
+  };
+  ch?.addEventListener('message', onMessage);
+  const result = loadForUser(userId);
+  result.catch(() => {});
+  launchLoad = { userId, result, messages, stop: () => ch?.removeEventListener('message', onMessage) };
+}
+
+/** The launch load, if it's for `userId` (taken once: later loads read again). */
+function takeLaunchLoad(userId: string): NonNullable<typeof launchLoad> | null {
+  const l = launchLoad;
+  launchLoad = null;
+  l?.stop();
+  return l?.userId === userId ? l : null;
+}
+
 /** Remove an account's medications and dose history from this device (and its other tabs). */
 export async function deleteLocalData(userId: string): Promise<void> {
   // Under the load lock: a load, lock or unlock of this device's copy that's under way in any tab
@@ -114,8 +150,10 @@ export async function deleteLocalData(userId: string): Promise<void> {
   dataChannel()?.postMessage({ userId, from: tabId, cleared: true } satisfies TabMessage);
 }
 
-function isOld(l: DoseLog, cutoff: number) {
-  return Date.parse(l.scheduledFor) < cutoff;
+function isOld(l: DoseLog, cutoff: number, cutoffIso: string) {
+  const at = l.scheduledFor;
+  // Times this app writes (toISOString) compare as text, without parsing a year of them on launch.
+  return at.length === 24 && at[10] === 'T' && at[23] === 'Z' ? at < cutoffIso : Date.parse(at) < cutoff;
 }
 
 /** A load that's no longer wanted (closed, or sync stopped, meanwhile): nothing was loaded. */
@@ -249,7 +287,10 @@ async function loadAndTidy(userId: string, wanted: () => boolean = () => true): 
   );
   if (medications.some((m, i) => m !== data.medications[i])) unmerge(userId); // recounted
   const cutoff = nowMs - LOG_RETENTION_MS;
-  const doseLogs = data.doseLogs.some((l) => isOld(l, cutoff)) ? data.doseLogs.filter((l) => !isOld(l, cutoff)) : data.doseLogs;
+  const cutoffIso = new Date(cutoff).toISOString();
+  const doseLogs = data.doseLogs.some((l) => isOld(l, cutoff, cutoffIso))
+    ? data.doseLogs.filter((l) => !isOld(l, cutoff, cutoffIso))
+    : data.doseLogs;
   const next = { version: 1 as const, medications, doseLogs };
   // (Cloud copies of dropped logs are removed by sync; recounts sync as edits, see reconcile.)
   await writeChanges(userId, changesBetween(data, next));
@@ -613,10 +654,17 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
     };
     window.addEventListener('storage', onStorage);
 
-    loadForUser(
-      userId,
-      handle?.dataKey() && syncUid ? { uid: syncUid, key: () => handle.dataKey(), wanted } : undefined,
-      () => !cancelled && !ended(),
+    // Started before the app rendered (a guest's, see preloadLaunchData), with the other tabs'
+    // edits it heard about meanwhile: this effect's listener took over from its listener just now.
+    const preloaded = handle ? null : takeLaunchLoad(userId);
+    if (preloaded) early.unshift(...preloaded.messages);
+    (
+      preloaded?.result ??
+      loadForUser(
+        userId,
+        handle?.dataKey() && syncUid ? { uid: syncUid, key: () => handle.dataKey(), wanted } : undefined,
+        () => !cancelled && !ended(),
+      )
     )
       // Locked in another tab meanwhile: not kept readable elsewhere instead.
       .catch((e) =>

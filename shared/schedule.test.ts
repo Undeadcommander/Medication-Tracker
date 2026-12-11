@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyScheduleEdit,
   describeSchedule,
   effectiveTimes,
   isDueOn,
@@ -114,5 +115,150 @@ describe('DST spring-forward', () => {
     const after = d(2026, 1, 3, 12);
     expect(nextOccurrence(s, after)?.getTime()).toBe(occurrencesBetween(s, new Date(after.getTime() + 1), d(2026, 2, 1))[0].getTime());
     expect(nextOccurrence(s, d(2026, 1, 10, 22))).toBeNull();
+  });
+});
+
+describe('editing a schedule keeps its history', () => {
+  const hours = (occ: Date[]) => occ.map((o) => `${o.getDate()}@${o.getHours()}:${String(o.getMinutes()).padStart(2, '0')}`);
+  const timed = (preset: Schedule['preset'], times: string[], start = '2026-01-01'): Schedule => ({
+    ...makeSchedule(preset, start),
+    useSpecificTimes: true,
+    times,
+  });
+
+  it('keeps past doses at the old time and moves future ones, without touching the start date', () => {
+    const prev = timed('daily', ['09:00']);
+    const next = applyScheduleEdit(prev, timed('daily', ['08:00']), d(2026, 1, 10, 12));
+    expect(next.startDate).toBe('2026-01-01');
+    expect(next.past).toHaveLength(1);
+    expect(hours(occurrencesBetween(next, d(2026, 1, 9), d(2026, 1, 13)))).toEqual(['9@9:00', '10@9:00', '11@8:00', '12@8:00']);
+    // Everything before the edit is exactly what the old schedule produced, so logs still match.
+    const before = (s: Schedule) => occurrencesBetween(s, d(2026, 1, 1), d(2026, 1, 10, 12)).map((o) => o.getTime());
+    expect(before(next)).toEqual(before(prev));
+  });
+
+  it('moving a dose earlier before it was due still leaves that day one dose to log', () => {
+    const next = applyScheduleEdit(timed('daily', ['09:00']), timed('daily', ['08:00']), d(2026, 1, 10, 8, 30));
+    expect(hours(occurrencesOn(next, d(2026, 1, 10)))).toEqual(['10@8:00']);
+  });
+
+  it('adding a dose after the day has started only adds the doses still to come', () => {
+    const next = applyScheduleEdit(timed('daily', ['09:00']), timed('twice_daily', ['09:00', '21:00']), d(2026, 1, 10, 10));
+    expect(hours(occurrencesOn(next, d(2026, 1, 10)))).toEqual(['10@9:00', '10@21:00']);
+    expect(hours(occurrencesOn(next, d(2026, 1, 9)))).toEqual(['9@9:00']);
+  });
+
+  it('dropping a dose keeps the ones already past that day', () => {
+    const next = applyScheduleEdit(timed('twice_daily', ['09:00', '21:00']), timed('daily', ['09:00']), d(2026, 1, 10, 22));
+    expect(hours(occurrencesOn(next, d(2026, 1, 10)))).toEqual(['10@9:00', '10@21:00']);
+    expect(hours(occurrencesOn(next, d(2026, 1, 11)))).toEqual(['11@9:00']);
+  });
+
+  it('adding a morning dose to an evening one mid-morning starts the morning dose tomorrow', () => {
+    const next = applyScheduleEdit(timed('daily', ['21:00']), timed('twice_daily', ['09:00', '21:00']), d(2026, 1, 10, 10));
+    expect(hours(occurrencesOn(next, d(2026, 1, 10)))).toEqual(['10@21:00']);
+    expect(hours(occurrencesOn(next, d(2026, 1, 11)))).toEqual(['11@9:00', '11@21:00']);
+  });
+
+  it('moving an evening dose to the morning mid-day still leaves that day one dose to log', () => {
+    const next = applyScheduleEdit(timed('daily', ['21:00']), timed('daily', ['08:00']), d(2026, 1, 10, 10));
+    expect(hours(occurrencesOn(next, d(2026, 1, 10)))).toEqual(['10@8:00']);
+  });
+
+  it('a later time-only change keeps the cadence a rhythm change started', () => {
+    let s = applyScheduleEdit(timed('daily', ['09:00']), timed('every_other_day', ['09:00']), d(2026, 1, 10, 7));
+    s = applyScheduleEdit(s, timed('every_other_day', ['08:00']), d(2026, 1, 15, 12));
+    expect(s.rhythmStart).toBe('2026-01-10');
+    expect(hours(occurrencesBetween(s, d(2026, 1, 14), d(2026, 1, 19)))).toEqual(['14@9:00', '16@8:00', '18@8:00']);
+  });
+
+  it("doesn't add a missed dose for a day the old rule had none", () => {
+    // Jan 10 is an off day for every-other-day from Jan 1; switching to daily at 3 PM.
+    const next = applyScheduleEdit(timed('every_other_day', ['09:00']), timed('daily', ['09:00']), d(2026, 1, 10, 15));
+    expect(occurrencesOn(next, d(2026, 1, 10))).toEqual([]);
+    expect(hours(occurrencesOn(next, d(2026, 1, 11)))).toEqual(['11@9:00']);
+  });
+
+  it('a new every-N-day rhythm counts from the day of the change', () => {
+    const next = applyScheduleEdit(timed('daily', ['09:00']), timed('every_other_day', ['09:00']), d(2026, 1, 10, 7));
+    expect(next.rhythmStart).toBe('2026-01-10');
+    expect(occurrencesBetween(next, d(2026, 1, 8), d(2026, 1, 15)).map((o) => o.getDate())).toEqual([8, 9, 10, 12, 14]);
+  });
+
+  it('changing only the time keeps an every-other-day cadence', () => {
+    // Every other day from Jan 1 falls on odd dates; Jan 10 (the edit) is an off day.
+    const next = applyScheduleEdit(timed('every_other_day', ['09:00']), timed('every_other_day', ['08:00']), d(2026, 1, 10, 12));
+    expect(next.rhythmStart).toBeUndefined();
+    expect(hours(occurrencesBetween(next, d(2026, 1, 7), d(2026, 1, 14)))).toEqual(['7@9:00', '9@9:00', '11@8:00', '13@8:00']);
+  });
+
+  it('stacks several edits, each applying from when it was made', () => {
+    let s = timed('daily', ['09:00']);
+    s = applyScheduleEdit(s, timed('daily', ['08:00']), d(2026, 1, 5, 12));
+    s = applyScheduleEdit(s, timed('daily', ['07:00']), d(2026, 1, 8, 12));
+    expect(s.past).toHaveLength(2);
+    expect(hours(occurrencesBetween(s, d(2026, 1, 4), d(2026, 1, 11)))).toEqual([
+      '4@9:00', '5@9:00', '6@8:00', '7@8:00', '8@8:00', '9@7:00', '10@7:00',
+    ]);
+    expect(nextOccurrence(s, d(2026, 1, 8, 12))?.getTime()).toBe(d(2026, 1, 9, 7).getTime());
+  });
+
+  it('two edits in one day settle on the last one without doubling that day', () => {
+    let s = timed('daily', ['09:00']);
+    s = applyScheduleEdit(s, timed('daily', ['10:00']), d(2026, 1, 10, 7));
+    s = applyScheduleEdit(s, timed('daily', ['11:00']), d(2026, 1, 10, 8));
+    expect(hours(occurrencesOn(s, d(2026, 1, 10)))).toEqual(['10@11:00']);
+  });
+
+  it('an edit replaced from before it was made is dropped, and undoing it leaves no history', () => {
+    const typo = applyScheduleEdit(timed('daily', ['09:00']), timed('daily', ['08:00']), d(2026, 1, 10, 8, 30));
+    // The fix takes over from the typo's 8:00 dose, which was never logged.
+    const fixed = applyScheduleEdit(typo, timed('daily', ['10:00']), d(2026, 1, 10, 8));
+    expect(fixed.past).toHaveLength(1);
+    expect(hours(occurrencesOn(fixed, d(2026, 1, 10)))).toEqual(['10@10:00']);
+    expect(hours(occurrencesOn(fixed, d(2026, 1, 9)))).toEqual(['9@9:00']);
+    const undone = applyScheduleEdit(typo, timed('daily', ['09:00']), d(2026, 1, 10, 8));
+    expect(undone.past).toBeUndefined();
+    expect(hours(occurrencesOn(undone, d(2026, 1, 10)))).toEqual(['10@9:00']);
+  });
+
+  it('fixing the start date keeps the cadence past doses were logged against', () => {
+    let s = applyScheduleEdit(timed('daily', ['09:00']), timed('every_other_day', ['09:00']), d(2026, 2, 1, 7));
+    const feb = (x: Schedule) => occurrencesBetween(x, d(2026, 2, 1), d(2026, 2, 10)).map((o) => o.getDate());
+    expect(feb(s)).toEqual([1, 3, 5, 7, 9]);
+    s = applyScheduleEdit(s, { ...timed('every_other_day', ['09:00']), startDate: '2026-01-02' }, d(2026, 2, 10, 12));
+    expect(s.startDate).toBe('2026-01-02');
+    expect(feb(s)).toEqual([1, 3, 5, 7, 9]);
+    // From the change on, the cadence counts from the start date the user picked (Jan 2 + 2n days).
+    expect(occurrencesBetween(s, d(2026, 2, 11), d(2026, 2, 15)).map((o) => o.getDate())).toEqual([11, 13]);
+  });
+
+  it('saving an unchanged schedule returns it as it was, whatever order its keys were stored in', () => {
+    const s = applyScheduleEdit(timed('daily', ['09:00']), timed('every_other_day', ['09:00']), d(2026, 1, 10, 7));
+    const reordered = JSON.parse(JSON.stringify({ past: s.past, rhythmStart: s.rhythmStart, ...s })) as Schedule;
+    expect(applyScheduleEdit(reordered, { ...reordered }, d(2026, 1, 12))).toBe(reordered);
+  });
+
+  it('only date changes or an unchanged rule add no history', () => {
+    const prev = timed('daily', ['09:00']);
+    expect(applyScheduleEdit(prev, { ...prev, endDate: '2026-02-01' }, d(2026, 1, 10)).past).toBeUndefined();
+    // Same doses, stored as default times instead of specific ones.
+    expect(applyScheduleEdit(prev, makeSchedule('daily', '2026-01-01'), d(2026, 1, 10)).past).toBeUndefined();
+  });
+
+  it('replaces the rule outright before its first dose', () => {
+    const prev = timed('daily', ['09:00'], '2026-01-10');
+    const next = applyScheduleEdit(prev, timed('daily', ['08:00'], '2026-01-10'), d(2026, 1, 9));
+    expect(next.past).toBeUndefined();
+    expect(hours(occurrencesOn(next, d(2026, 1, 10)))).toEqual(['10@8:00']);
+  });
+
+  it('isDueOn follows the rule in force on that day', () => {
+    const next = applyScheduleEdit(timed('daily', ['09:00']), {
+      ...timed('custom', ['09:00']), unit: 'week', interval: 1, weekdays: [1],
+    }, d(2026, 1, 10, 12)); // Sat Jan 10 2026
+    expect(isDueOn(next, d(2026, 1, 9))).toBe(true); // Fri, old daily rule
+    expect(isDueOn(next, d(2026, 1, 11))).toBe(false); // Sun
+    expect(isDueOn(next, d(2026, 1, 12))).toBe(true); // Mon
   });
 });

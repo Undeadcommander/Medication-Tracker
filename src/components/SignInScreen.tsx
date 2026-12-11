@@ -183,6 +183,8 @@ export function SignInScreen({ onSignIn, initialError = null, notice = null, wai
     setAttempt(describeAttempt());
   };
 
+  // index.html paints this screen as it first shows (still loading) before the app starts: keep
+  // that copy in step with this one.
   return (
     <main className="signin">
       <div className="signin-card card">

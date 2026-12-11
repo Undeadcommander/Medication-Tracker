@@ -103,7 +103,8 @@ function MedTileView({ med, medLogs, onHand, now, onOpen }: Props) {
 
 /**
  * Re-renders only when this medication, its own logs or its supply changed, or the clock minute
- * moved (the labels are minute-granular), not on every 30s tick, dialog change or other medication's dose.
+ * moved (the labels are minute-granular), not on a refresh within the same minute, a dialog change or
+ * another medication's dose.
  */
 export const MedTile = memo(
   MedTileView,

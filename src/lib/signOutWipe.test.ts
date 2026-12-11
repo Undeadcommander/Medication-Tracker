@@ -91,7 +91,7 @@ vi.mock('./sync', () => ({
   releaseSyncClient: vi.fn(async () => {}),
   secureLocalCopy: vi.fn(async () => {}),
 }));
-vi.mock('./drugLookup', () => ({
+vi.mock('./drugCache', () => ({
   clearDrugInfoCache: vi.fn(),
 }));
 
@@ -106,7 +106,7 @@ const {
 const authMod = await import('./auth');
 const storeMod = await import('./store');
 const syncMod = await import('./sync');
-const drugMod = await import('./drugLookup');
+const drugMod = await import('./drugCache');
 
 const user: User = { id: 'firebase:u1', name: 'Ada', provider: 'google' };
 const fakeSync = () =>

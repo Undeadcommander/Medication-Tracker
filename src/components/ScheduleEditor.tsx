@@ -11,6 +11,8 @@ import type { FrequencyPreset, RepeatUnit, Schedule } from '../../shared/types';
 
 interface Props {
   value: Schedule;
+  /** The start date saved before this edit, when editing an existing medication. */
+  savedStartDate?: string;
   onChange: (s: Schedule) => void;
 }
 
@@ -37,7 +39,7 @@ function fitTimes(times: string[], count: number | undefined, preset: FrequencyP
   return out;
 }
 
-export function ScheduleEditor({ value: s, onChange }: Props) {
+export function ScheduleEditor({ value: s, savedStartDate, onChange }: Props) {
   const uid = useId();
   const set = (patch: Partial<Schedule>) => onChange({ ...s, ...patch });
 
@@ -235,6 +237,18 @@ export function ScheduleEditor({ value: s, onChange }: Props) {
       <p className="sched-summary" aria-live="polite">
         <strong>Summary:</strong> {describeSchedule(s)}
       </p>
+      {savedStartDate !== undefined &&
+        (s.startDate > savedStartDate ? (
+          <p className="field-hint sched-edit-note sched-edit-warn" role="note">
+            Doses before the new start date won't show in this medication's history or count toward adherence. To
+            change the schedule from today on, keep the start date as it was.
+          </p>
+        ) : (
+          <p className="field-hint sched-edit-note">
+            Schedule changes apply from now on. Doses you've already logged and your adherence stay as they were, so
+            there's no need to change the start date.
+          </p>
+        ))}
     </fieldset>
   );
 }

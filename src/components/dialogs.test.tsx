@@ -52,6 +52,7 @@ import { DeleteAccountDialog } from './DeleteAccountDialog';
 import { ExportImportDialog } from './ExportImportDialog';
 import { SyncEncryptionDialog } from './SyncEncryptionDialog';
 import { SignOutDialog } from './SignOutDialog';
+import { onDemand } from './lazyDialogs';
 
 interface FakeEl {
   nodeType: number;
@@ -859,5 +860,67 @@ describe('DeleteAccountDialog regressions (#12)', () => {
       resolveDelete({ deleted: true });
     });
     expect(onDeleted).not.toHaveBeenCalled();
+  });
+});
+
+describe('dialogs loaded on demand', () => {
+  const Hello = ({ name }: { name: string; onClose?: () => void }) => React.createElement('p', null, `Hello ${name}`);
+  const render = async (el: React.ReactElement) => {
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await act(async () => root!.render(el));
+  };
+
+  it('shows a dialog whose code is already loaded in the same render, with no loading step', async () => {
+    const [Dialog, preload] = onDemand(async () => Hello);
+    await preload();
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    // flushSync: rendered without waiting for anything to resolve.
+    act(() => flushSync(() => root!.render(React.createElement(Dialog, { name: 'Ana' }))));
+    expect(fakeDoc.body.textContent).toContain('Hello Ana');
+  });
+
+  it('loads a dialog not loaded yet when it opens, and loads its code only once', async () => {
+    const load = vi.fn(async () => Hello);
+    const [Dialog, preload] = onDemand(load);
+    await render(React.createElement(Dialog, { name: 'Ben' }));
+    expect(fakeDoc.body.textContent).toContain('Hello Ben');
+    await preload();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("says when a dialog can't load, and loads it on Try again", async () => {
+    let fail = true;
+    const load = vi.fn(async () => {
+      if (fail) throw new Error('offline');
+      return Hello;
+    });
+    const [Dialog, preload] = onDemand(load);
+    await expect(preload()).rejects.toThrow('offline');
+    const onClose = vi.fn();
+    await render(React.createElement(Dialog, { name: 'Cy', onClose }));
+    expect(fakeDoc.body.textContent).toContain("Dosely couldn't load this");
+    await act(async () => buttons('Close')[0]!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fail = false;
+    await act(async () => buttons('Try again')[0]!.click());
+    expect(fakeDoc.body.textContent).toContain('Hello Cy');
+    expect(fakeDoc.body.textContent).not.toContain("couldn't load");
+    expect(load).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the unlock form a place in the page while it loads, and if it fails', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const [Inline] = onDemand(async () => {
+      await gate;
+      throw new Error('offline');
+    });
+    await render(React.createElement(Inline, { inline: true } as { inline?: boolean }));
+    expect(walkEls(fakeDoc.body, (el) => el.getAttribute('aria-label') === 'Loading')).toHaveLength(1);
+    await act(async () => release());
+    expect(fakeDoc.body.textContent).toContain("Couldn't load");
+    expect(buttons('Try again')).toHaveLength(1);
+    expect(buttons('Close')).toHaveLength(0);
   });
 });

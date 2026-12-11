@@ -151,6 +151,7 @@ export function MedDetail({ med, logs, now, onClose, onEdit, onDelete, onToggleN
           </div>
           <p className="muted">
             Starting {formatDay(fromDateKey(s.startDate))}
+            {s.past?.length ? ` · changed ${formatDay(new Date(s.past[s.past.length - 1].until))}` : ''}
             {s.endDate ? ` · ending ${formatDay(fromDateKey(s.endDate))}` : ''}
           </p>
           <label className="switch-row">

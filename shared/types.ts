@@ -5,6 +5,27 @@ export type FrequencyPreset = 'daily' | 'twice_daily' | 'every_other_day' | 'cus
 /** Unit for a custom repeat rule. */
 export type RepeatUnit = 'day' | 'week';
 
+/** The repeat rule part of a schedule: which days and times doses fall on. */
+export interface ScheduleRule {
+  preset: FrequencyPreset;
+  useSpecificTimes: boolean;
+  times: string[];
+  interval?: number;
+  unit?: RepeatUnit;
+  weekdays?: number[];
+  /**
+   * Local "YYYY-MM-DD" the every-N-day/week rhythm counts from, when it differs from the
+   * schedule's startDate (the rule changed after the schedule started).
+   */
+  rhythmStart?: string;
+}
+
+/** A rule the schedule used before it was edited. */
+export interface PastScheduleRule extends ScheduleRule {
+  /** ISO timestamp the rule stopped applying: doses from then on follow the next rule. */
+  until: string;
+}
+
 export interface Schedule {
   preset: FrequencyPreset;
   /**
@@ -24,6 +45,13 @@ export interface Schedule {
   startDate: string;
   /** Optional last day (inclusive), local "YYYY-MM-DD". */
   endDate?: string;
+  /** See ScheduleRule.rhythmStart. */
+  rhythmStart?: string;
+  /**
+   * Rules used before the current one, oldest first (ascending `until`). Editing a schedule keeps
+   * the old rule for the doses before the edit, so past logs and adherence stay as they were.
+   */
+  past?: PastScheduleRule[];
 }
 
 export interface Medication {

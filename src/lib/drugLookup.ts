@@ -5,6 +5,9 @@
 //   - openFDA drug labels (indications, dosing, warnings, ...)
 // Everything here is best-effort: unknown medications must always remain usable.
 import type { DrugInfo } from '../../shared/types';
+import { INFO_KEY_PREFIX, onClearDrugInfo } from './drugCache';
+
+export { clearDrugInfoCache } from './drugCache';
 
 export interface DrugStrength {
   label: string;
@@ -24,7 +27,6 @@ const OPENFDA_URL = 'https://api.fda.gov/drug/label.json';
 
 const FETCH_TIMEOUT_MS = 8000;
 const INFO_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const INFO_KEY_PREFIX = 'medtracker.druginfo.';
 const INFO_MAX_ENTRIES = 60;
 const SEARCH_CACHE_MAX = 100;
 const SECTION_MAX_CHARS = 1500;
@@ -370,6 +372,7 @@ export function parseStrengthLabel(label: string): { dosage: string; form?: stri
 // ---------------------------------------------------------------------------
 
 const searchCache = new Map<string, DrugSuggestion[]>();
+onClearDrugInfo(() => searchCache.clear());
 
 function rememberSearch(key: string, value: DrugSuggestion[]) {
   searchCache.delete(key);
@@ -424,21 +427,6 @@ function readCachedInfo(key: string): DrugInfo | null {
     return parsed.v;
   } catch {
     return null;
-  }
-}
-
-/** Signing out: forget which medications were looked up on this device (searches and drug info). */
-export function clearDrugInfoCache(): void {
-  searchCache.clear();
-  try {
-    const keys: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k?.startsWith(INFO_KEY_PREFIX)) keys.push(k);
-    }
-    keys.forEach((k) => localStorage.removeItem(k));
-  } catch {
-    /* storage unavailable */
   }
 }
 

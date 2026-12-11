@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppData, DoseStatus, Medication } from '../shared/types';
 import { AccountMenu } from './components/AccountMenu';
-import { DeleteAccountDialog } from './components/DeleteAccountDialog';
-import { ExportImportDialog } from './components/ExportImportDialog';
-import { MedDetail } from './components/MedDetail';
-import { MedForm } from './components/MedForm';
+import {
+  DeleteAccountDialog,
+  ExportImportDialog,
+  MedDetail,
+  MedForm,
+  NotificationSettings,
+  preloadDialogs,
+  SignOutDialog,
+  SyncEncryptionDialog,
+} from './components/lazyDialogs';
 import { MedGrid } from './components/MedTile';
-import { NotificationSettings } from './components/NotificationSettings';
 import { SignInScreen } from './components/SignInScreen';
-import { SignOutDialog } from './components/SignOutDialog';
-import { SyncEncryptionDialog } from './components/SyncEncryptionDialog';
 import { TodayPanel } from './components/TodayPanel';
 import {
   finishDeletionBeforeReuse,
@@ -62,18 +65,32 @@ type Dialog =
 
 const NAME_ORDER = new Intl.Collator(undefined, { sensitivity: 'base' });
 
-/** Re-render every 30s so "due"/"next dose" labels stay current. */
-function useNow(intervalMs = 30_000): Date {
+/**
+ * Re-render as each minute starts, so "due"/"next dose" labels stay current: doses are set to the
+ * minute, so nothing on screen changes in between.
+ */
+function useNow(): Date {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), intervalMs);
-    const onVisible = () => document.visibilityState === 'visible' && setNow(new Date());
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const t = new Date();
+      setNow(t);
+      // A few ms past the minute, so a timer that fires early doesn't land just before it.
+      timer = setTimeout(tick, 60_000 - (t.getTime() % 60_000) + 5);
+    };
+    timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 5);
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      clearTimeout(timer);
+      tick();
+    };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
-      clearInterval(id);
+      clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [intervalMs]);
+  }, []);
   return now;
 }
 
@@ -102,6 +119,9 @@ function useSettled(value: boolean, ms: number): boolean {
   }, [value, ms]);
   return value && settled;
 }
+
+/** How long after a guest's app opens Firebase is loaded (see the Firebase effect in App). */
+const GUEST_FIREBASE_DELAY_MS = 3000;
 
 const DELETED_NOTICE = 'This account was deleted, so it was signed out in this tab too.';
 
@@ -290,63 +310,77 @@ export default function App() {
   // Firebase is the source of truth for Google sessions: it picks up redirect sign-ins,
   // refreshes the profile (name/photo), and ends the session if it was revoked or signed out elsewhere.
   useEffect(() => {
-    // Not if the user has chosen something else on the sign-in screen meanwhile.
-    const seq = signInSeq.current;
-    completeRedirectSignIn()
-      .then((u) => {
-        if (!u || seq !== signInSeq.current || shownRef.current?.user.provider === 'guest') return;
-        // Signed in on purpose, like the pop-up (see handleSignIn): even to an account deleted here
-        // before, waiting if it's still being deleted in another tab. (Others are taken up below.)
-        if (needsCleanupBeforeReuse(u.id)) void handleSignIn(u);
-      })
-      .catch((e: Error) => {
-        if (seq === signInSeq.current) setAuthError({ message: e.message });
+    let stopWatching: (() => void) | null = null;
+    const start = () => {
+      // Not if the user has chosen something else on the sign-in screen meanwhile.
+      const seq = signInSeq.current;
+      completeRedirectSignIn()
+        .then((u) => {
+          if (!u || seq !== signInSeq.current || shownRef.current?.user.provider === 'guest') return;
+          // Signed in on purpose, like the pop-up (see handleSignIn): even to an account deleted here
+          // before, waiting if it's still being deleted in another tab. (Others are taken up below.)
+          if (needsCleanupBeforeReuse(u.id)) void handleSignIn(u);
+        })
+        .catch((e: Error) => {
+          if (seq === signInSeq.current) setAuthError({ message: e.message });
+        });
+      stopWatching = watchAuth((fbUser) => {
+        // Signed out outside the app (not by signing out here): lock its data on this device.
+        const current = userRef.current;
+        if (!fbUser && current?.provider === 'google' && !isSigningOut(current.id)) {
+          // Deleted in another tab (this one wasn't told): nothing to lock, it's gone.
+          if (isAccountDeleted(current.id)) checkDeletedElsewhere();
+          else void lockAfterSignedOutElsewhere(current);
+        }
+        if (fbUser && current?.provider !== 'guest') {
+          if (isSigningOut(fbUser.id)) {
+            // Not taken up while another tab signs it out: come back if that stops.
+            if (!current && !isLeavingHere(fbUser.id)) leaveFor(fbUser.id);
+          } else if (current?.id === fbUser.id && isAccountDeleted(fbUser.id)) {
+            // Deleted in another tab, and this one hadn't heard: it's signed out below, and says why.
+            leftFor.current = null;
+            stopLocalReminders();
+            setNotice(DELETED_NOTICE);
+          }
+        }
+        // (Read before it's checked below, like at startup.)
+        const mark = fbUser ? deletionMark(fbUser.id) : null;
+        setShown((cur) => {
+          if (fbUser) {
+            if (cur?.user.provider === 'guest') return cur; // guest chose not to sign in on this device
+            // Another choice is waiting to take effect (see handleSignIn): not replaced from here.
+            if (waitingRef.current && waitingRef.current.id !== fbUser.id) return cur;
+            if (isSigningOut(fbUser.id)) return cur; // Firebase hasn't caught up with the sign-out yet
+            // Deleted here, but Firebase still has the sign-in (removing it failed): not brought back
+            // from that. Signing in again on purpose does (see handleSignIn).
+            if (isAccountDeleted(fbUser.id)) return cur?.user.id === fbUser.id ? null : cur;
+            // Signed out with some of its data left on this device: that's removed first (handleSignIn).
+            if (pendingWipes().includes(fbUser.id) && cur?.user.id !== fbUser.id) return cur;
+            saveSession(fbUser);
+            // (The same account: the session it started keeps its mark.)
+            return { user: fbUser, mark: cur?.user.id === fbUser.id ? cur.mark : mark };
+          }
+          if (cur?.user.provider === 'google') {
+            // Signing out here: the dialog leaves once this device is clear (it signs out last).
+            if (isSigningOut(cur.user.id)) return cur;
+            clearSession();
+            return null;
+          }
+          return cur;
+        });
       });
-    return watchAuth((fbUser) => {
-      // Signed out outside the app (not by signing out here): lock its data on this device.
-      const current = userRef.current;
-      if (!fbUser && current?.provider === 'google' && !isSigningOut(current.id)) {
-        // Deleted in another tab (this one wasn't told): nothing to lock, it's gone.
-        if (isAccountDeleted(current.id)) checkDeletedElsewhere();
-        else void lockAfterSignedOutElsewhere(current);
-      }
-      if (fbUser && current?.provider !== 'guest') {
-        if (isSigningOut(fbUser.id)) {
-          // Not taken up while another tab signs it out: come back if that stops.
-          if (!current && !isLeavingHere(fbUser.id)) leaveFor(fbUser.id);
-        } else if (current?.id === fbUser.id && isAccountDeleted(fbUser.id)) {
-          // Deleted in another tab, and this one hadn't heard: it's signed out below, and says why.
-          leftFor.current = null;
-          stopLocalReminders();
-          setNotice(DELETED_NOTICE);
-        }
-      }
-      // (Read before it's checked below, like at startup.)
-      const mark = fbUser ? deletionMark(fbUser.id) : null;
-      setShown((cur) => {
-        if (fbUser) {
-          if (cur?.user.provider === 'guest') return cur; // guest chose not to sign in on this device
-          // Another choice is waiting to take effect (see handleSignIn): not replaced from here.
-          if (waitingRef.current && waitingRef.current.id !== fbUser.id) return cur;
-          if (isSigningOut(fbUser.id)) return cur; // Firebase hasn't caught up with the sign-out yet
-          // Deleted here, but Firebase still has the sign-in (removing it failed): not brought back
-          // from that. Signing in again on purpose does (see handleSignIn).
-          if (isAccountDeleted(fbUser.id)) return cur?.user.id === fbUser.id ? null : cur;
-          // Signed out with some of its data left on this device: that's removed first (handleSignIn).
-          if (pendingWipes().includes(fbUser.id) && cur?.user.id !== fbUser.id) return cur;
-          saveSession(fbUser);
-          // (The same account: the session it started keeps its mark.)
-          return { user: fbUser, mark: cur?.user.id === fbUser.id ? cur.mark : mark };
-        }
-        if (cur?.user.provider === 'google') {
-          // Signing out here: the dialog leaves once this device is clear (it signs out last).
-          if (isSigningOut(cur.user.id)) return cur;
-          clearSession();
-          return null;
-        }
-        return cur;
-      });
-    });
+    };
+    // A guest's app doesn't need Firebase to open, so its code (a large download and start-up) waits
+    // until the app is up instead of competing with loading it. Signed-in sessions start it now.
+    if (shownRef.current?.user.provider === 'guest') {
+      const t = setTimeout(start, GUEST_FIREBASE_DELAY_MS);
+      return () => {
+        clearTimeout(t);
+        stopWatching?.();
+      };
+    }
+    start();
+    return () => stopWatching?.();
   }, [handleSignIn, leaveFor]);
 
   if (!shown || !user) {
@@ -521,6 +555,18 @@ function Tracker({
     return () => clearTimeout(t);
   }, [loaded, data.medications, data.doseLogs, syncTick]);
 
+  // Fetch the dialogs' code once the list (or the locked screen) is on screen and the page is idle, so opening one later
+  // doesn't wait for it (see lazyDialogs).
+  useEffect(() => {
+    if (!loaded && access === 'open') return;
+    if (typeof requestIdleCallback === 'function') {
+      const id = requestIdleCallback(preloadDialogs, { timeout: 2000 });
+      return () => cancelIdleCallback(id);
+    }
+    const t = setTimeout(preloadDialogs, 300);
+    return () => clearTimeout(t);
+  }, [loaded, access]);
+
   // Signed out or switched account: stop this account's reminders (here and on the push server),
   // so its doses don't keep prompting notifications.
   useEffect(() => () => void syncReminders([], []).catch(() => {}), []);
@@ -573,6 +619,7 @@ function Tracker({
   const detailMed = dialog?.kind === 'detail' ? findMed(dialog.id) : undefined;
   const editMed = dialog?.kind === 'edit' ? findMed(dialog.id) : undefined;
 
+  // index.html paints this greeting (and the header, and "Loading…") before the app starts: keep it in step.
   const greeting = (() => {
     const h = now.getHours();
     const first = user.provider === 'google' ? user.name.split(' ')[0] : '';

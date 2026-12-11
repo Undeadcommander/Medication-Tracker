@@ -373,7 +373,7 @@ vi.mock('./push', () => ({
   forgetReminderState: vi.fn(),
 }));
 
-vi.mock('./drugLookup', () => ({ clearDrugInfoCache: vi.fn() }));
+vi.mock('./drugCache', () => ({ clearDrugInfoCache: vi.fn() }));
 
 // ---------- helpers ----------
 

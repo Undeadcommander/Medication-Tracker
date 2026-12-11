@@ -83,6 +83,22 @@ export function nextDoseFor(med: Medication, logs: DoseLog[], now = new Date()):
   return null;
 }
 
+/**
+ * When an edit of `med`'s schedule made at `now` should take over (see applyScheduleEdit). Today's
+ * doses already logged stay with the old rule, even ones logged ahead of time; a dose that's due but
+ * not logged and not yet missed goes to the new rule, so moving a late dose (or fixing a wrong time
+ * just saved) moves today's dose too instead of leaving it behind.
+ */
+export function scheduleEditTime(med: Medication, logs: DoseLog[], now = new Date()): Date {
+  const today = dosesForDay([med], logs, now, now);
+  let t = now.getTime();
+  for (const d of today) if (d.status === 'due' && d.at.getTime() < t) t = d.at.getTime();
+  for (const d of today) {
+    if ((d.status === 'taken' || d.status === 'skipped') && d.at.getTime() >= t) t = d.at.getTime() + 1;
+  }
+  return new Date(t);
+}
+
 export interface Adherence {
   taken: number;
   total: number;

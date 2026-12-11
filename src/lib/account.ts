@@ -2,7 +2,7 @@
 // the Google sign-in account in Firebase Authentication, and this device's copy (local data, sync
 // keys, the Firestore offline cache and reminders).
 import { clearSession, deleteFirebaseUser, loadSession, reauthenticateForDeletion, signOut, type User } from './auth';
-import { clearDrugInfoCache } from './drugLookup';
+import { clearDrugInfoCache } from './drugCache';
 import { disablePush, forgetReminderState, stopLocalReminders, syncReminders } from './push';
 import {
   accountsInUse,

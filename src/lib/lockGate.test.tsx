@@ -482,7 +482,7 @@ vi.mock('./push', () => ({
 }));
 
 const drug = vi.hoisted(() => ({ clearDrugInfoCache: vi.fn() }));
-vi.mock('./drugLookup', () => ({ clearDrugInfoCache: drug.clearDrugInfoCache }));
+vi.mock('./drugCache', () => ({ clearDrugInfoCache: drug.clearDrugInfoCache }));
 
 // The passphrase strength check can be made to fail to load (see "sync refuses passphrases it could not rate").
 const strengthCtl = vi.hoisted(() => ({ unavailable: false }));

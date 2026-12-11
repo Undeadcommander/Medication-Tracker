@@ -285,7 +285,7 @@ vi.mock('./push', () => ({
   syncReminders: vi.fn(async () => ({ count: 0, mode: 'off' as const })),
 }));
 
-vi.mock('./drugLookup', () => ({
+vi.mock('./drugCache', () => ({
   clearDrugInfoCache: vi.fn(),
 }));
 
