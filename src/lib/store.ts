@@ -20,8 +20,8 @@ import {
   type Changes,
 } from './localDb';
 import { logsByMed, stampEdit, supplyOnHand, unitsPerDose } from './supply';
-import { accountDeletedSince, checkDeletedElsewhere, deletionMark, holdSession, isAccountDeleted } from './session';
-import { loadDeviceKey } from './keyStore';
+import { accountDeletedSince, checkDeletedElsewhere, deletionMark, holdSession, isAccountDeleted, isSigningOut, pendingWipes } from './session';
+import { loadDeviceKey, type StoredKey } from './keyStore';
 import { legacyDataKey, sealLocal, unsealLocal, withLoadLock } from './localSeal';
 import {
   discardIfSynced,
@@ -36,7 +36,7 @@ import {
 } from './sync';
 import { SyncCryptoError } from './syncCrypto';
 import { LOG_RETENTION_MS } from './syncOps';
-import { mergeAppData } from './vault';
+import { mergeAppData } from './mergeData';
 
 export const EMPTY_DATA: AppData = { version: 1, medications: [], doseLogs: [] };
 
@@ -97,40 +97,189 @@ function dataChannel(): BroadcastChannel | null {
   return channel;
 }
 
-/** A guest's data, loaded while the app starts up (see preloadLaunchData). */
+interface LaunchSettled {
+  data: AppData;
+  persistent: boolean;
+  unlockedKey?: StoredKey;
+  /** Number of buffered cross-tab messages already folded into `data` by peekLaunchHydration. */
+  appliedMessages?: number;
+}
+
+/** An account's launch preload started before React renders (see preloadLaunchData). */
 let launchLoad: {
   userId: string;
-  result: ReturnType<typeof loadForUser>;
+  syncUid?: string;
+  /** True when the account needed a stored device key before reading local data. */
+  encrypted: boolean;
+  ready: Promise<void>;
+  result: ReturnType<typeof loadForUser> | null;
+  settled: LaunchSettled | null;
   /** Other tabs' edits that arrived before the app was listening for them. */
   messages: TabMessage[];
+  /** Another tab touched this account's keys, signed out, or deleted it during preload. */
+  invalidated: boolean;
+  /** Discarded or aborted: any in-flight preload loadForUser should stop without writing. */
+  discarded: boolean;
+  /** Handed over to useAppData: do not start new preload work or mark preloadedAtLaunchUserId late. */
+  taken: boolean;
   stop: () => void;
 } | null = null;
 
+/** Account whose launch preload hydrated the initial UI (used to defer background auth until after first paint). */
+let preloadedAtLaunchUserId: string | null = null;
+
+/** True when `userId` was hydrated from launch preload (false in unit tests and non-preloaded sessions). */
+export function wasPreloadedAtLaunch(userId: string): boolean {
+  return preloadedAtLaunchUserId === userId;
+}
+
 /**
- * Start loading a guest's data before React renders (from main.tsx), so it's ready, or nearly,
- * when the app asks for it instead of only starting then. Only for a guest: a signed-in account's
- * load depends on its sync state, which isn't known yet.
+ * Release any unused launch preload (e.g. App opened on SignInScreen or a different account than
+ * main.tsx preloaded), closing its channels and dropping any plaintext/key references from memory.
  */
-export function preloadLaunchData(userId: string): void {
-  if (launchLoad || userId !== 'guest') return;
+export function discardLaunchLoad(keepUserId?: string): void {
+  const l = launchLoad;
+  if (!l || (keepUserId && l.userId === keepUserId)) return;
+  launchLoad = null;
+  l.taken = true;
+  l.discarded = true;
+  l.invalidated = true;
+  l.settled = null;
+  l.messages.length = 0;
+  l.stop();
+  if (preloadedAtLaunchUserId === l.userId) preloadedAtLaunchUserId = null;
+}
+
+/**
+ * Start loading an account's local data before React renders (from main.tsx), so React's very first
+ * render paints medications directly instead of flashing "Checking cloud sync…" and "Loading…".
+ *
+ * Security invariant: for an encrypted (or unknown) Google account, reads the device key first and
+ * NEVER reads `medtracker-data` unless a valid non-extractable device key is stored here.
+ */
+export function preloadLaunchData(userId: string, syncUid?: string): Promise<void> {
+  if (launchLoad) return launchLoad.ready;
   const messages: TabMessage[] = [];
   const ch = dataChannel();
+  const keyCh = syncUid && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('medtracker-keys') : null;
+  const marker = syncUid ? encryptionMarker(syncUid) : 'off';
+  const encrypted = Boolean(syncUid && marker !== 'off');
+  const entry = {
+    userId,
+    syncUid,
+    encrypted,
+    ready: Promise.resolve(),
+    result: null as ReturnType<typeof loadForUser> | null,
+    settled: null as LaunchSettled | null,
+    messages,
+    invalidated: false,
+    discarded: false,
+    taken: false,
+    stop: () => {
+      ch?.removeEventListener('message', onMessage);
+      keyCh?.close();
+    },
+  };
   const onMessage = (e: MessageEvent<TabMessage>) => {
     const msg = e.data;
     if (msg && msg.userId === userId && msg.from !== tabId) messages.push(msg);
   };
   ch?.addEventListener('message', onMessage);
-  const result = loadForUser(userId);
-  result.catch(() => {});
-  launchLoad = { userId, result, messages, stop: () => ch?.removeEventListener('message', onMessage) };
+  keyCh?.addEventListener('message', (e: MessageEvent<{ uid?: string }>) => {
+    const target = e.data?.uid;
+    if (target === syncUid || target === '*') {
+      entry.invalidated = true;
+      entry.discarded = true;
+      entry.settled = null;
+      entry.messages.length = 0;
+      if (preloadedAtLaunchUserId === userId) preloadedAtLaunchUserId = null;
+    }
+  });
+
+  // Note: `taken` is intentionally NOT checked here so a guest or unencrypted Google preload that
+  // is still in-flight when useAppData adopts `entry.result` finishes cleanly instead of aborting.
+  const stillValid = () =>
+    !entry.discarded &&
+    !entry.invalidated &&
+    !isSigningOut(userId) &&
+    !isAccountDeleted(userId) &&
+    !pendingWipes().includes(userId);
+
+  if (!encrypted) {
+    const result = loadForUser(userId, undefined, stillValid);
+    entry.result = result;
+    entry.ready = result
+      .then((res) => {
+        if (!entry.taken && stillValid()) {
+          entry.settled = res;
+          preloadedAtLaunchUserId = userId;
+        }
+      })
+      .catch(() => {});
+  } else {
+    // Encrypted (or unknown) Google account: verify stored device key FIRST; never read data if locked.
+    entry.ready = localCopySettled(syncUid!)
+      .then(() => loadDeviceKey(syncUid!))
+      .then((stored) => {
+        if (!stored || entry.taken || !stillValid()) return;
+        const unlocked = {
+          uid: syncUid!,
+          key: (): UnlockedKey | null => (stillValid() ? { key: stored.key, keyId: stored.keyId, stored: true } : null),
+          wanted: stillValid,
+        };
+        const result = loadForUser(userId, unlocked, stillValid);
+        entry.result = result;
+        return result.then((res) => {
+          if (!entry.taken && stillValid()) {
+            entry.settled = { ...res, unlockedKey: stored };
+            preloadedAtLaunchUserId = userId;
+          }
+        });
+      })
+      .catch(() => {});
+  }
+  launchLoad = entry;
+  return entry.ready;
 }
 
-/** The launch load, if it's for `userId` (taken once: later loads read again). */
-function takeLaunchLoad(userId: string): NonNullable<typeof launchLoad> | null {
+/** Non-destructive snapshot of a settled launch preload (StrictMode-safe for useState initializers). */
+function peekLaunchHydration(userId: string, syncUid?: string): LaunchSettled | null {
+  const l = launchLoad;
+  if (!l || l.userId !== userId || l.syncUid !== syncUid || l.invalidated || !l.settled) return null;
+  if (isSigningOut(userId) || isAccountDeleted(userId) || pendingWipes().includes(userId)) return null;
+  let d = l.settled.data;
+  const count = l.messages.length;
+  for (let i = 0; i < count; i++) {
+    const msg = l.messages[i]!;
+    d = 'cleared' in msg ? EMPTY_DATA : applyChanges(d, msg.changes);
+  }
+  return { ...l.settled, data: d, appliedMessages: count };
+}
+
+/** True if an active launch preload for this account was invalidated by another tab meanwhile. */
+function isLaunchInvalidated(userId: string, syncUid?: string): boolean {
+  return Boolean(launchLoad && launchLoad.userId === userId && launchLoad.syncUid === syncUid && launchLoad.invalidated);
+}
+
+/** The launch load, if it's for `userId` and still valid (taken once: later loads read again). */
+function takeLaunchLoad(userId: string, syncUid?: string): NonNullable<typeof launchLoad> | null {
   const l = launchLoad;
   launchLoad = null;
-  l?.stop();
-  return l?.userId === userId ? l : null;
+  if (l) {
+    l.taken = true;
+    l.stop();
+  }
+  if (!l || l.userId !== userId || l.syncUid !== syncUid || l.invalidated) {
+    if (l) l.discarded = true;
+    return null;
+  }
+  // An encrypted preload that hasn't settled yet is discarded so useAppData loads with the sync
+  // handle's own key instead of racing or running a duplicate loadForUser.
+  if (l.encrypted && !l.settled) {
+    l.discarded = true;
+    return null;
+  }
+  return l;
 }
 
 /** Remove an account's medications and dose history from this device (and its other tabs). */
@@ -285,7 +434,8 @@ async function loadAndTidy(userId: string, wanted: () => boolean = () => true): 
       ? stampEdit(m, { ...m, supplyRemaining: supplyOnHand(m, data.doseLogs) ?? 0, supplyCountedAt: new Date(nowMs).toISOString() })
       : m,
   );
-  if (medications.some((m, i) => m !== data.medications[i])) unmerge(userId); // recounted
+  const medsChanged = medications.some((m, i) => m !== data.medications[i]);
+  if (medsChanged) unmerge(userId); // recounted
   const cutoff = nowMs - LOG_RETENTION_MS;
   const cutoffIso = new Date(cutoff).toISOString();
   const doseLogs = data.doseLogs.some((l) => isOld(l, cutoff, cutoffIso))
@@ -293,7 +443,10 @@ async function loadAndTidy(userId: string, wanted: () => boolean = () => true): 
     : data.doseLogs;
   const next = { version: 1 as const, medications, doseLogs };
   // (Cloud copies of dropped logs are removed by sync; recounts sync as edits, see reconcile.)
-  await writeChanges(userId, changesBetween(data, next));
+  // Common launch path changes nothing: skip the O(N) diffById scan over all logs.
+  if (medsChanged || doseLogs !== data.doseLogs) {
+    await writeChanges(userId, changesBetween(data, next));
+  }
   return next;
 }
 
@@ -415,10 +568,15 @@ export function prepareImport(current: AppData, incoming: AppData, deletedInClou
  * it's deleted since (see session.ts).
  */
 export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: () => void, mark?: string | null) {
-  const [data, setDataState] = useState<AppData>(EMPTY_DATA);
-  const [loaded, setLoaded] = useState(false);
+  // Non-destructive read of launch preload (settled before mount in main.tsx): hydrates render #1
+  // with real medications so there is zero "Checking cloud sync…" or "Loading…" flash.
+  const [hydratedOnMount] = useState<LaunchSettled | null>(() => peekLaunchHydration(userId, syncUid));
+  const [data, setDataState] = useState<AppData>(() => hydratedOnMount?.data ?? EMPTY_DATA);
+  const [loaded, setLoaded] = useState(() => Boolean(hydratedOnMount));
   const [saveError, setSaveError] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(() =>
+    hydratedOnMount?.unlockedKey ? { state: 'connecting', lock: 'unlocked', cloudLoaded: false } : null,
+  );
   /** The key is being forgotten here: closed while this device's copy is encrypted. */
   const [sealing, setSealing] = useState(false);
   /**
@@ -431,11 +589,18 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
   const access: DataAccess = sealing ? 'locked' : dataAccess(syncUid, syncStatus);
   const open = access === 'open';
   /** Resolves once this device's copy is loaded (and while it stays loaded); sync waits for it. */
-  const readyRef = useRef<Deferred>(deferred());
+  const readyRef = useRef<Deferred | null>(null);
+  if (!readyRef.current) {
+    const d = deferred();
+    if (hydratedOnMount) d.resolve();
+    readyRef.current = d;
+  }
   // The latest state, updated synchronously so each edit is diffed against what preceded it.
   const dataRef = useRef(data);
-  const loadedRef = useRef(false);
-  const persistentRef = useRef(true);
+  const loadedRef = useRef(Boolean(hydratedOnMount));
+  const persistentRef = useRef(hydratedOnMount?.persistent ?? true);
+  /** False while still using the initial launch-hydrated snapshot; true after lock or explicit reload. */
+  const needsLoadRef = useRef(!hydratedOnMount);
   /** A save failed: the next one writes everything, so nothing it missed is lost. */
   const dirtyRef = useRef(false);
   const syncRef = useRef<SyncHandle | null>(null);
@@ -565,6 +730,11 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       setSyncControls(null);
       return;
     }
+    // Only pass the preloaded key while still in the initial non-reloaded mount and not invalidated.
+    const initialKey =
+      !needsLoadRef.current && hydratedOnMount?.unlockedKey && !isLaunchInvalidated(userId, syncUid)
+        ? hydratedOnMount.unlockedKey
+        : undefined;
     const handle = startSync({
       uid: syncUid,
       getLocal: () => dataRef.current,
@@ -573,8 +743,10 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       onAccountDeleted: () => onAccountDeletedRef.current?.(),
       // Signed out, or deleted in any tab (told or not): nothing more is queued, kept or uploaded.
       isEnded: () => endedFnRef.current(),
-      localReady: () => readyRef.current.promise,
+      localReady: () => readyRef.current!.promise,
       localHidden: () => !loadedRef.current,
+      initialKey,
+      deferConnect: Boolean(hydratedOnMount && (!hydratedOnMount.unlockedKey || initialKey)),
       sealLocal: async (key, keyId, { elsewhere = false, unless, onSealed } = {}) => {
         // Stop showing and saving the data first, so nothing readable is written back afterwards.
         loadedRef.current = false;
@@ -625,15 +797,82 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
   // is dropped from memory.
   useEffect(() => {
     let cancelled = false;
+    if (!open) {
+      needsLoadRef.current = true;
+      loadedRef.current = false;
+      setLoaded(false);
+      show(EMPTY_DATA);
+      if (readyRef.current!.done) readyRef.current = deferred();
+      return;
+    }
+    if (ended()) {
+      needsLoadRef.current = true;
+      loadedRef.current = false;
+      setLoaded(false);
+      show(EMPTY_DATA);
+      return;
+    }
+    const ch = dataChannel();
+    const onStorage = (e: StorageEvent) => {
+      if (!persistentRef.current && loadedRef.current && (e.key === null || e.key === legacyKey(userId))) {
+        show(readLegacy(userId) ?? EMPTY_DATA);
+      }
+    };
+
+    // Already hydrated from launch preload (StrictMode-safe: cleanup + remount keeps the data without
+    // flashing EMPTY_DATA or re-reading IndexedDB). A lock/unlock or reload flips needsLoadRef true.
+    if (!needsLoadRef.current && hydratedOnMount && reloads === 0) {
+      const wasInvalidated = isLaunchInvalidated(userId, syncUid);
+      const preloaded = takeLaunchLoad(userId, syncUid);
+      // If another tab touched keys / locked the account between render and effect, drop the
+      // preloaded data and wait for startSync (which already started with checking/no key) to reload.
+      if (wasInvalidated || (hydratedOnMount.unlockedKey && syncRef.current && !syncRef.current.dataKey())) {
+        needsLoadRef.current = true;
+        loadedRef.current = false;
+        setLoaded(false);
+        show(EMPTY_DATA);
+        if (readyRef.current!.done) readyRef.current = deferred();
+        // If this was an unencrypted account whose `open` stays true, bump reloads so it reloads fresh.
+        if (!hydratedOnMount.unlockedKey) setReloads((n) => n + 1);
+        return;
+      }
+      const deltaStart = hydratedOnMount.appliedMessages ?? 0;
+      if (preloaded && preloaded.messages.length > deltaStart) {
+        let d = dataRef.current;
+        for (let i = deltaStart; i < preloaded.messages.length; i++) {
+          const msg = preloaded.messages[i]!;
+          d = 'cleared' in msg ? EMPTY_DATA : applyChanges(d, msg.changes);
+        }
+        if (d !== dataRef.current) show(d);
+      }
+      const onMessage = (e: MessageEvent<TabMessage>) => {
+        const msg = e.data;
+        if (!msg || msg.userId !== userId || msg.from === tabId) return;
+        show('cleared' in msg ? EMPTY_DATA : applyChanges(dataRef.current, msg.changes));
+      };
+      ch?.addEventListener('message', onMessage);
+      window.addEventListener('storage', onStorage);
+      loadedRef.current = true;
+      setLoaded(true);
+      if (!readyRef.current!.done) readyRef.current!.resolve();
+      syncRef.current?.localShown?.();
+      return () => {
+        cancelled = true;
+        loadedRef.current = false;
+        ch?.removeEventListener('message', onMessage);
+        window.removeEventListener('storage', onStorage);
+      };
+    }
+
     loadedRef.current = false;
     setLoaded(false);
     show(EMPTY_DATA);
-    if (!open) {
-      if (readyRef.current.done) readyRef.current = deferred();
+    const handle = syncUid ? syncRef.current : null;
+    // Defense-in-depth: never read local data for an encrypted/unknown Google account without a key.
+    if (syncUid && encryptionMarker(syncUid) !== 'off' && !handle?.dataKey()) {
+      if (readyRef.current!.done) readyRef.current = deferred();
       return;
     }
-    if (ended()) return;
-    const handle = syncUid ? syncRef.current : null;
     /** Still unlocked, and this load still wanted (see loadForUser). */
     const wanted = () => !cancelled && !ended() && syncRef.current === handle;
     /** Messages from other tabs that arrive while loading: applied once loaded. */
@@ -644,20 +883,13 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       if (early) return void early.push(msg);
       show('cleared' in msg ? EMPTY_DATA : applyChanges(dataRef.current, msg.changes));
     };
-    const ch = dataChannel();
     ch?.addEventListener('message', onMessage);
-    // Without IndexedDB, other tabs' edits arrive as localStorage events instead.
-    const onStorage = (e: StorageEvent) => {
-      if (!persistentRef.current && loadedRef.current && (e.key === null || e.key === legacyKey(userId))) {
-        show(readLegacy(userId) ?? EMPTY_DATA);
-      }
-    };
     window.addEventListener('storage', onStorage);
 
-    // Started before the app rendered (a guest's, see preloadLaunchData), with the other tabs'
-    // edits it heard about meanwhile: this effect's listener took over from its listener just now.
-    const preloaded = handle ? null : takeLaunchLoad(userId);
-    if (preloaded) early.unshift(...preloaded.messages);
+    // Started before the app rendered (see preloadLaunchData), with the other tabs' edits it heard
+    // about meanwhile: this effect's listener took over from its listener just now.
+    const preloaded = takeLaunchLoad(userId, syncUid);
+    if (preloaded?.result) early.unshift(...preloaded.messages);
     (
       preloaded?.result ??
       loadForUser(
@@ -690,7 +922,7 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
         show(d);
         loadedRef.current = true;
         setLoaded(true);
-        readyRef.current.resolve();
+        readyRef.current!.resolve();
         // Shown again (e.g. encrypting it failed): edits queued while it was hidden go up now.
         syncRef.current?.localShown?.();
       });
@@ -700,12 +932,13 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       ch?.removeEventListener('message', onMessage);
       window.removeEventListener('storage', onStorage);
     };
-  }, [userId, syncUid, open, show, reloads, lockedOut, ended]);
+  }, [userId, syncUid, open, show, reloads, lockedOut, ended, hydratedOnMount]);
 
-  // Fetch the sync code and open Firestore's cache while this device's copy is still loading.
+  // Fetch the sync code and open Firestore's cache while this device's copy is still loading
+  // (skipped when launch preload already hydrated the UI: startSync connects right after first paint).
   useEffect(() => {
-    if (syncUid) preloadSync();
-  }, [syncUid]);
+    if (syncUid && !hydratedOnMount) preloadSync();
+  }, [syncUid, hydratedOnMount]);
 
   // Signing out or deleting the account (in this tab or another) clears this device: stop saving
   // and syncing first, and let a load already under way finish, so nothing is written back

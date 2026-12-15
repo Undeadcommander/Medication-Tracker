@@ -1,19 +1,177 @@
-/* Dosely service worker: push notifications only (no offline caching). */
+/* Dosely service worker: instant app-shell caching + push notifications. */
 
-self.addEventListener('install', () => {
-  self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
-});
+// Replaced by the Vite production build with a content hash and the build's core app-shell files.
+// In dev (PRECACHE_VERSION === 'dev'), fetch caching stays off so Vite HMR always serves fresh code.
+const PRECACHE_VERSION = 'dev';
+const PRECACHE_ASSETS = [];
 
 // Paths are resolved against this worker's scope, so the app works under a sub-path
 // (e.g. https://user.github.io/Medication-Tracker/).
 const SCOPE = self.registration.scope;
+const SCOPE_URL = new URL(SCOPE);
 const ICON = new URL('icons/icon-192.png', SCOPE).href;
 // API root is passed as ?api=… when the page registers the worker; absent = no reminder server.
 const API = new URL(self.location.href).searchParams.get('api');
+
+// Scope the cache prefix to this deployment's pathname so two deployments on the same
+// shared GitHub Pages origin (e.g. /Medication-Tracker/ and a staging fork) never evict each other.
+const CACHE_PREFIX = `dosely-shell-${SCOPE_URL.pathname}-`;
+const CACHE_NAME = `${CACHE_PREFIX}${PRECACHE_VERSION}`;
+const CACHE_ENABLED = PRECACHE_VERSION !== 'dev' && PRECACHE_ASSETS.length > 0;
+
+/**
+ * Static app-shell precache: core HTML, icons, manifest and entry/dialog bundles (no user data).
+ * Best-effort per asset so a transient network glitch during install never blocks the service
+ * worker from activating and handling push notifications.
+ */
+async function precacheShell() {
+  if (!CACHE_ENABLED || typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    // Fetch all assets in parallel, then store `./` only if the entry JS chunk(s) also succeeded so
+    // an interrupted update can never cache an index.html whose entry bundle isn't cached yet.
+    let htmlEntry = null;
+    let entryJsFailed = false;
+    await Promise.all(
+      PRECACHE_ASSETS.map(async (asset) => {
+        const isHtml = asset === './';
+        const isEntryJs = asset.startsWith('assets/index-') && asset.endsWith('.js');
+        try {
+          const url = new URL(asset, SCOPE).href;
+          // Non-hashed files (index.html, manifest, icons) bypass browser HTTP cache on SW update so
+          // an expiring CDN/HTTP cache can never pair stale HTML with new hashed asset paths.
+          const isHashed = asset.startsWith('assets/');
+          const res = await fetch(url, isHashed ? undefined : { cache: 'reload' });
+          // Never store failed, opaque, or redirected responses (a redirected cached page fails navigation).
+          if (!res || !res.ok || res.redirected || res.type === 'opaque') {
+            if (isEntryJs) entryJsFailed = true;
+            return;
+          }
+          if (isHtml) htmlEntry = { url, res };
+          else await cache.put(url, res);
+        } catch {
+          if (isEntryJs) entryJsFailed = true;
+          /* best effort: fetch handler falls back to network on miss */
+        }
+      }),
+    );
+    if (htmlEntry && !entryJsFailed) {
+      await cache.put(htmlEntry.url, htmlEntry.res);
+    }
+  } catch {
+    /* cache storage unavailable (e.g. private mode / quota): push worker still activates */
+  }
+}
+
+/**
+ * Drop older Dosely shell caches for this deployment while keeping the single most recent previous
+ * cache alive so a tab that opened on the previous index.html right as a new deploy activated can
+ * still load its lazy chunks (dialogs, Firebase) without hitting 404s. Never touches other apps'
+ * caches on a shared GitHub Pages origin.
+ */
+async function cleanupOldCaches() {
+  if (typeof caches === 'undefined') return;
+  try {
+    const keys = await caches.keys();
+    const older = keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME);
+    // CacheStorage.keys() is in creation order: keep the latest previous version, drop everything older.
+    const toDelete = older.slice(0, -1);
+    await Promise.all(toDelete.map((k) => caches.delete(k)));
+  } catch {
+    /* ignore cache cleanup failures */
+  }
+}
+
+self.addEventListener('install', (event) => {
+  if (CACHE_ENABLED && typeof caches !== 'undefined') {
+    event.waitUntil(precacheShell().then(() => self.skipWaiting()));
+  } else {
+    self.skipWaiting();
+  }
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(cleanupOldCaches().then(() => self.clients.claim()));
+});
+
+/** Find `cacheKey` in any kept previous deployment cache for this scope (newest first). */
+async function matchPreviousCache(cacheKey) {
+  const keys = await caches.keys();
+  const previous = keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).reverse();
+  for (const k of previous) {
+    const oldCache = await caches.open(k);
+    const hit = await oldCache.match(cacheKey);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/**
+ * Cache-first lookup in the active shell cache; for content-hashed assets, also checks the kept
+ * previous deployment cache on miss so an in-flight tab from the prior version never 404s lazy chunks.
+ * For navigations, only falls back to a previous cache if both the active cache and network fail
+ * (e.g. offline right after an interrupted SW update).
+ */
+async function cacheFirst(cacheKey, request, storeOnMiss, checkPreviousCaches) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(cacheKey);
+  if (cached) return cached;
+  if (checkPreviousCaches) {
+    const prevHit = await matchPreviousCache(cacheKey);
+    if (prevHit) return prevHit;
+  }
+  try {
+    const res = await fetch(request);
+    if (storeOnMiss && res && res.ok && !res.redirected && res.type !== 'opaque') {
+      try {
+        await cache.put(cacheKey, res.clone());
+      } catch {
+        /* storage quota full: still return the network response */
+      }
+    }
+    return res;
+  } catch (err) {
+    if (!checkPreviousCaches) {
+      const prevHit = await matchPreviousCache(cacheKey).catch(() => undefined);
+      if (prevHit) return prevHit;
+    }
+    throw err;
+  }
+}
+
+self.addEventListener('fetch', (event) => {
+  if (!CACHE_ENABLED || typeof caches === 'undefined') return;
+  const req = event.request;
+  if (!req || req.method !== 'GET') return;
+
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+  if (url.origin !== SCOPE_URL.origin || !url.href.startsWith(SCOPE)) return;
+
+  const relPath = url.href.slice(SCOPE.length).split(/[?#]/)[0];
+  // Never intercept service worker updates, API calls, or Firebase self-hosted OAuth helpers.
+  if (relPath === 'sw.js' || relPath.startsWith('__/auth/') || relPath.startsWith('api/')) return;
+
+  // App navigation (including notification deep-links like /?take=...&at=...): instant cached shell.
+  if (req.mode === 'navigate') {
+    if (relPath === '' || relPath === 'index.html') {
+      event.respondWith(cacheFirst(SCOPE, req, true, false).catch(() => fetch(req)));
+    }
+    return;
+  }
+
+  // Static app assets (content-hashed Vite chunks, icons, manifest): instant cache-first.
+  // Skip caching the 1.7 MB zxcvbn strength engine so cache storage stays compact.
+  if (relPath.startsWith('assets/') || relPath.startsWith('icons/') || relPath === 'manifest.webmanifest') {
+    const isHashed = relPath.startsWith('assets/');
+    const storeOnMiss = !relPath.startsWith('assets/strengthEngine-');
+    event.respondWith(cacheFirst(url.href, req, storeOnMiss, isHashed).catch(() => fetch(req)));
+  }
+});
 
 /** A notification for several doses (data.reminder.doses): it can be snoozed, not marked as taken. */
 function isGroup(data) {

@@ -4,7 +4,7 @@
 import type { AppData, DoseLog, Medication } from '../../shared/types';
 import { diffById } from './arrayDiff';
 import { mergeMed } from './supply';
-import { validateDoseLog, validateMedication } from './vault';
+import { validateDoseLog, validateMedication } from './mergeData';
 
 /** One change to push. */
 export type SyncOp =

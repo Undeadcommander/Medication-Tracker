@@ -4,10 +4,10 @@
 // passphrase (or this device's stored key). Edits not uploaded yet stay in it, and it's put back
 // once the account is unlocked again with the same key.
 import type { AppData } from '../../shared/types';
-import { clearSealedMark, deleteAccount, loadAccount, loadSealed, localDbAvailable, restoreSealed, storeSealed } from './localDb';
+import { clearSealedMark, deleteAccount, isSealed, loadAccount, loadSealed, localDbAvailable, restoreSealed, storeSealed } from './localDb';
 import { openLocalCopy, sealLocalCopy, type SealedLocalCopy } from './syncCrypto';
 import { applyQueuedDeletions, parseQueue, queueKey, type OpRef } from './syncOps';
-import { mergeAppData } from './vault';
+import { mergeAppData } from './mergeData';
 
 /** Where older versions kept an account's data (and the fallback without IndexedDB), as one localStorage string. */
 export const legacyDataKey = (userId: string) => `medtracker.data.${userId}`;
@@ -124,7 +124,8 @@ function queuedRefs(uid: string): OpRef[] {
  * applyQueuedDeletions).
  */
 export async function unsealLocal(userId: string, uid: string, key: CryptoKey, keyId: string): Promise<void> {
-  const sealed = await loadSealed<SealedLocalCopy>(userId, keyId);
+  // If isSealed fails, err on the side of clearing the mark so a valid sealed copy still restores.
+  const [sealed, marked] = await Promise.all([loadSealed<SealedLocalCopy>(userId, keyId), isSealed(userId).catch(() => true)]);
   let data: unknown;
   if (sealed) {
     try {
@@ -133,7 +134,11 @@ export async function unsealLocal(userId: string, uid: string, key: CryptoKey, k
       /* left as it is */
     }
   }
-  if (!isAppData(data)) return clearSealedMark(userId); // nothing to put back
+  if (!isAppData(data)) {
+    // Only open a readwrite transaction when a sealed mark is actually present (common launch has none).
+    if (marked) await clearSealedMark(userId);
+    return;
+  }
   const current = await loadAccount(userId);
   const restored = isEmpty(current) ? data : mergeAppData(data, current);
   await restoreSealed(userId, keyId, applyQueuedDeletions(restored, queuedRefs(uid)));

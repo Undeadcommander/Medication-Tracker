@@ -12,31 +12,59 @@ export interface StoredKey {
   keyId: string;
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  const p = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB is not available'));
     const req = indexedDB.open(DB_NAME, 1);
     req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      const clear = () => {
+        if (dbPromise === p) dbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        clear();
+      };
+      db.onclose = clear;
+      resolve(db);
+    };
     req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
     req.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
+  }).catch((e) => {
+    if (dbPromise === p) dbPromise = null;
+    throw e;
+  });
+  dbPromise = p;
+  return p;
+}
+
+async function runOnce<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T | undefined> {
+  const db = await openDb();
+  return new Promise<T | undefined>((resolve, reject) => {
+    const tx = db.transaction(STORE, mode);
+    const req = fn(tx.objectStore(STORE));
+    let result: T | undefined;
+    if (req) req.onsuccess = () => (result = req.result);
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB error'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB aborted'));
   });
 }
 
 async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T | undefined> {
-  const db = await openDb();
   try {
-    return await new Promise<T | undefined>((resolve, reject) => {
-      const tx = db.transaction(STORE, mode);
-      const req = fn(tx.objectStore(STORE));
-      let result: T | undefined;
-      if (req) req.onsuccess = () => (result = req.result);
-      tx.oncomplete = () => resolve(result);
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB error'));
-      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB aborted'));
-    });
-  } finally {
-    db.close();
+    return await runOnce(mode, fn);
+  } catch (e) {
+    // If the cached connection closed between openDb() and db.transaction(), reopen once.
+    if (e instanceof Error && e.name === 'InvalidStateError') {
+      dbPromise = null;
+      return runOnce(mode, fn);
+    }
+    throw e;
   }
 }
 

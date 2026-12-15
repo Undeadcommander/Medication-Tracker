@@ -16,6 +16,8 @@ interface SwHarness {
   clientPostMessage: ReturnType<typeof vi.fn>;
   clients: { url: string; focus: () => Promise<void>; postMessage: (msg: unknown) => void }[];
   fetch: ReturnType<typeof vi.fn>;
+  skipWaiting: ReturnType<typeof vi.fn>;
+  claim: ReturnType<typeof vi.fn>;
   pushManager?: FakePushManager;
 }
 
@@ -77,17 +79,23 @@ function makeFakeIndexedDb(initial?: Record<string, Record<string, unknown>>) {
 function loadSw(opts?: {
   hasClients?: boolean;
   api?: string;
+  scope?: string;
   indexedDB?: unknown;
   pushManager?: FakePushManager;
   fetch?: ReturnType<typeof vi.fn>;
+  caches?: unknown;
+  precacheVersion?: string;
+  precacheAssets?: string[];
 }): SwHarness {
   const listeners: Record<string, (event: unknown) => void> = {};
   const showNotification = vi.fn(async () => {});
   const openWindow = vi.fn(async () => null);
   const clientFocus = vi.fn(async () => {});
   const clientPostMessage = vi.fn();
+  const skipWaiting = vi.fn();
+  const claim = vi.fn(async () => {});
   const fetchMock = opts?.fetch ?? vi.fn();
-  const scope = 'https://app.example/';
+  const scope = opts?.scope ?? 'https://app.example/';
   const href = opts?.api ? `${scope}sw.js?api=${encodeURIComponent(opts.api)}` : `${scope}sw.js`;
   const clients =
     opts?.hasClients === false
@@ -101,9 +109,9 @@ function loadSw(opts?: {
       showNotification,
       ...(opts?.pushManager ? { pushManager: opts.pushManager } : {}),
     },
-    skipWaiting: vi.fn(),
+    skipWaiting,
     clients: {
-      claim: vi.fn(),
+      claim,
       matchAll: vi.fn(async () => clients),
       openWindow,
     },
@@ -113,13 +121,20 @@ function loadSw(opts?: {
     ...(opts?.indexedDB !== undefined ? { indexedDB: opts.indexedDB } : {}),
   };
 
-  const swSource = readFileSync(resolve(__dirname, '../../public/sw.js'), 'utf8');
+  let swSource = readFileSync(resolve(__dirname, '../../public/sw.js'), 'utf8');
+  if (opts?.precacheVersion !== undefined) {
+    swSource = swSource.replace("const PRECACHE_VERSION = 'dev';", `const PRECACHE_VERSION = '${opts.precacheVersion}';`);
+  }
+  if (opts?.precacheAssets !== undefined) {
+    swSource = swSource.replace('const PRECACHE_ASSETS = [];', `const PRECACHE_ASSETS = ${JSON.stringify(opts.precacheAssets)};`);
+  }
   runInNewContext(swSource, {
     self: selfMock,
     fetch: fetchMock,
     URL,
     Promise,
     indexedDB: opts?.indexedDB,
+    caches: opts?.caches,
     console,
   });
 
@@ -131,6 +146,8 @@ function loadSw(opts?: {
     clientPostMessage,
     clients,
     fetch: fetchMock,
+    skipWaiting,
+    claim,
     pushManager: opts?.pushManager,
   };
 }
@@ -364,5 +381,214 @@ describe('public/sw.js pushsubscriptionchange', () => {
     });
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+function makeFakeCaches(initial?: Record<string, Record<string, unknown>>) {
+  const stores = new Map<string, Map<string, unknown>>();
+  if (initial) {
+    for (const [name, entries] of Object.entries(initial)) {
+      stores.set(name, new Map(Object.entries(entries)));
+    }
+  }
+  const open = vi.fn(async (name: string) => {
+    let map = stores.get(name);
+    if (!map) stores.set(name, (map = new Map()));
+    return {
+      match: vi.fn(async (key: string) => map!.get(key)),
+      put: vi.fn(async (key: string, value: unknown) => void map!.set(key, value)),
+    };
+  });
+  return {
+    stores,
+    open,
+    keys: vi.fn(async () => [...stores.keys()]),
+    delete: vi.fn(async (name: string) => stores.delete(name)),
+  };
+}
+
+function fakeResponse(body: string, opts: { ok?: boolean; redirected?: boolean; type?: string } = {}) {
+  const res = {
+    body,
+    ok: opts.ok ?? true,
+    redirected: opts.redirected ?? false,
+    type: opts.type ?? 'basic',
+    clone: () => ({ ...res }),
+  };
+  return res;
+}
+
+describe('public/sw.js app-shell caching', () => {
+  const scope = 'https://user.github.io/Medication-Tracker/';
+  const cachePrefix = 'dosely-shell-/Medication-Tracker/-';
+
+  it('precaches non-hashed files with cache:reload, skips redirected/failed responses without blocking install, and skips waiting', async () => {
+    const caches = makeFakeCaches();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('broken')) return fakeResponse('err', { ok: false });
+      if (url.includes('redir')) return fakeResponse('redir', { redirected: true });
+      return fakeResponse(`body:${url}`);
+    });
+    const sw = loadSw({
+      scope,
+      caches,
+      fetch: fetchMock,
+      precacheVersion: 'abc123',
+      precacheAssets: ['./', 'manifest.webmanifest', 'assets/index-111.js', 'assets/broken.js', 'assets/redir.js'],
+    });
+
+    await fireWaitUntil(sw.listeners.install, {});
+
+    expect(fetchMock).toHaveBeenCalledWith(scope, { cache: 'reload' });
+    expect(fetchMock).toHaveBeenCalledWith(`${scope}manifest.webmanifest`, { cache: 'reload' });
+    expect(fetchMock).toHaveBeenCalledWith(`${scope}assets/index-111.js`, undefined);
+    const store = caches.stores.get(`${cachePrefix}abc123`)!;
+    expect(store.size).toBe(3);
+    expect(store.has(`${scope}assets/broken.js`)).toBe(false);
+    expect(store.has(`${scope}assets/redir.js`)).toBe(false);
+    expect(sw.skipWaiting).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the latest previous cache for in-flight tabs, deletes older ones, and never touches other deployments/apps', async () => {
+    const caches = makeFakeCaches({
+      [`${cachePrefix}v1`]: { [`${scope}assets/old-1.js`]: fakeResponse('v1') },
+      [`${cachePrefix}v2`]: { [`${scope}assets/prev-2.js`]: fakeResponse('v2') },
+      [`${cachePrefix}v3`]: { [scope]: fakeResponse('v3') },
+      'dosely-shell-/Staging/-v1': { 'https://user.github.io/Staging/': fakeResponse('staging') },
+      'other-github-pages-app-v1': { 'https://user.github.io/Other/': fakeResponse('other') },
+    });
+    const sw = loadSw({
+      scope,
+      caches,
+      precacheVersion: 'v3',
+      precacheAssets: ['./'],
+    });
+
+    await fireWaitUntil(sw.listeners.activate, {});
+
+    expect(caches.stores.has(`${cachePrefix}v1`)).toBe(false);
+    expect(caches.stores.has(`${cachePrefix}v2`)).toBe(true);
+    expect(caches.stores.has(`${cachePrefix}v3`)).toBe(true);
+    expect(caches.stores.has('dosely-shell-/Staging/-v1')).toBe(true);
+    expect(caches.stores.has('other-github-pages-app-v1')).toBe(true);
+    expect(sw.claim).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to the previous deployment cache for hashed assets so in-flight tabs do not 404 lazy chunks', async () => {
+    const oldChunk = fakeResponse('old-lazy-dialog');
+    const caches = makeFakeCaches({
+      [`${cachePrefix}v1`]: { [`${scope}assets/MedForm-old.js`]: oldChunk },
+      [`${cachePrefix}v2`]: { [scope]: fakeResponse('v2-html') },
+    });
+    const fetchMock = vi.fn();
+    const sw = loadSw({ scope, caches, fetch: fetchMock, precacheVersion: 'v2', precacheAssets: ['./'] });
+
+    let responded: Promise<unknown> | undefined;
+    sw.listeners.fetch({
+      request: { url: `${scope}assets/MedForm-old.js`, method: 'GET', mode: 'cors' },
+      respondWith: (p: Promise<unknown>) => (responded = p),
+    });
+
+    expect(await responded).toBe(oldChunk);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('serves cached app shell instantly for root navigation and notification ?take= deep-links', async () => {
+    const cachedHtml = fakeResponse('<html>cached</html>');
+    const caches = makeFakeCaches({ [`${cachePrefix}v1`]: { [scope]: cachedHtml } });
+    const fetchMock = vi.fn();
+    const sw = loadSw({ scope, caches, fetch: fetchMock, precacheVersion: 'v1', precacheAssets: ['./'] });
+
+    let responded: Promise<unknown> | undefined;
+    sw.listeners.fetch({
+      request: { url: `${scope}?take=med-1&at=2026-12-15T08:00:00.000Z`, method: 'GET', mode: 'navigate' },
+      respondWith: (p: Promise<unknown>) => (responded = p),
+    });
+
+    expect(await responded).toBe(cachedHtml);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to network if Cache Storage throws during navigation or asset fetch', async () => {
+    const networkHtml = fakeResponse('<html>network</html>');
+    const brokenCaches = {
+      open: vi.fn(async () => {
+        throw new Error('storage unavailable');
+      }),
+      keys: vi.fn(async () => []),
+      delete: vi.fn(async () => false),
+    };
+    const fetchMock = vi.fn(async () => networkHtml);
+    const sw = loadSw({ scope, caches: brokenCaches, fetch: fetchMock, precacheVersion: 'v1', precacheAssets: ['./'] });
+
+    let responded: Promise<unknown> | undefined;
+    sw.listeners.fetch({
+      request: { url: scope, method: 'GET', mode: 'navigate' },
+      respondWith: (p: Promise<unknown>) => (responded = p),
+    });
+
+    expect(await responded).toBe(networkHtml);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('caches missed runtime chunks (e.g. Firebase) but skips caching strengthEngine and redirected/opaque responses', async () => {
+    const caches = makeFakeCaches({ [`${cachePrefix}v1`]: {} });
+    const fetchMock = vi.fn(async (req: { url: string }) => {
+      if (req.url.includes('redirect')) return fakeResponse('redir', { redirected: true });
+      return fakeResponse(`js:${req.url}`);
+    });
+    const sw = loadSw({ scope, caches, fetch: fetchMock, precacheVersion: 'v1', precacheAssets: ['./'] });
+
+    const fireFetch = async (url: string) => {
+      let responded: Promise<unknown> | undefined;
+      sw.listeners.fetch({
+        request: { url, method: 'GET', mode: 'cors' },
+        respondWith: (p: Promise<unknown>) => (responded = p),
+      });
+      return responded ? await responded : undefined;
+    };
+
+    const fbUrl = `${scope}assets/index.esm-fb.js`;
+    const strengthUrl = `${scope}assets/strengthEngine-xyz.js`;
+    const redirUrl = `${scope}assets/redirect-1.js`;
+
+    await fireFetch(fbUrl);
+    await fireFetch(strengthUrl);
+    await fireFetch(redirUrl);
+
+    const store = caches.stores.get(`${cachePrefix}v1`)!;
+    expect(store.has(fbUrl)).toBe(true);
+    expect(store.has(strengthUrl)).toBe(false);
+    expect(store.has(redirUrl)).toBe(false);
+
+    // Second request for Firebase chunk is served straight from cache (no network fetch).
+    fetchMock.mockClear();
+    await fireFetch(fbUrl);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('never intercepts __/auth/*, api/*, sw.js, cross-origin, non-GET, or dev-mode requests', () => {
+    const caches = makeFakeCaches({ [`${cachePrefix}v1`]: { [scope]: fakeResponse('html') } });
+    const prodSw = loadSw({ scope, caches, precacheVersion: 'v1', precacheAssets: ['./'] });
+    const devSw = loadSw({ scope, caches });
+
+    const cases = [
+      { url: `${scope}__/auth/handler?state=abc`, method: 'GET', mode: 'navigate' },
+      { url: `${scope}__/auth/iframe.html`, method: 'GET', mode: 'navigate' },
+      { url: `${scope}api/push/reminders`, method: 'GET', mode: 'cors' },
+      { url: `${scope}sw.js?api=https://worker.example/api`, method: 'GET', mode: 'same-origin' },
+      { url: 'https://firestore.googleapis.com/v1/projects/x', method: 'GET', mode: 'cors' },
+      { url: scope, method: 'POST', mode: 'navigate' },
+    ];
+
+    for (const request of cases) {
+      const respondWith = vi.fn();
+      prodSw.listeners.fetch({ request, respondWith });
+      expect(respondWith, `prod should bypass ${request.url}`).not.toHaveBeenCalled();
+    }
+
+    const devRespondWith = vi.fn();
+    devSw.listeners.fetch({ request: { url: scope, method: 'GET', mode: 'navigate' }, respondWith: devRespondWith });
+    expect(devRespondWith).not.toHaveBeenCalled();
   });
 });

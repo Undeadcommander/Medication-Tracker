@@ -22,7 +22,7 @@
 import type { DocumentData, DocumentSnapshot, Firestore, QuerySnapshot, SnapshotMetadata, WriteBatch } from 'firebase/firestore';
 import type { AppData } from '../../shared/types';
 import { FIRESTORE_STORAGE_PREFIX, getFirebaseApp } from './auth';
-import { forgetAllDeviceKeys, forgetDeviceKey, forgetDeviceKeyIf, loadDeviceKey, saveDeviceKey } from './keyStore';
+import { forgetAllDeviceKeys, forgetDeviceKey, forgetDeviceKeyIf, loadDeviceKey, saveDeviceKey, type StoredKey } from './keyStore';
 import { clearDecrypted, loadDecrypted, saveDecrypted } from './localDb';
 import { discardReadable, sealLocal } from './localSeal';
 import {
@@ -66,7 +66,7 @@ import {
   type QueuedOp,
   type SyncOp,
 } from './syncOps';
-import { estimatePassphraseStrength, mergeAppData } from './vault';
+import { mergeAppData } from './mergeData';
 
 export type SyncState = 'connecting' | 'synced' | 'saving' | 'offline' | 'error' | 'locked' | 'setup';
 /** checking: waiting for the account's encryption settings; needs-setup: encryption never set up. */
@@ -534,6 +534,7 @@ function describeError(e: unknown): string {
 async function requireStrongEnough(passphrase: string): Promise<void> {
   let strength;
   try {
+    const { estimatePassphraseStrength } = await import('./vault');
     strength = await estimatePassphraseStrength(passphrase);
   } catch {
     throw new SyncCryptoError('strength-unavailable');
@@ -599,6 +600,10 @@ export function startSync(opts: {
     keyId: string,
     opts?: { elsewhere?: boolean; unless?: () => Promise<boolean>; onSealed?: () => Promise<void> },
   ) => Promise<void>;
+  /** Device key already read during launch preload, avoiding a second IndexedDB open on mount. */
+  initialKey?: StoredKey | null;
+  /** Local UI is already painted from device storage: defer Firestore import/open until after first paint. */
+  deferConnect?: boolean;
 }): SyncHandle {
   const { uid, getLocal, applyRemote, onStatus, onAccountDeleted } = opts;
   const localReady = () => opts.localReady?.() ?? Promise.resolve();
@@ -660,8 +665,27 @@ export function startSync(opts: {
   let lock: LockState = 'checking';
   const decryptCache: DecryptCache = new Map();
   let decodeMemo: DecodeMemo = newDecodeMemo();
-  /** The decrypted-item cache saved by earlier launches, loading. */
+  /** The decrypted-item cache saved by earlier launches, loaded lazily once cloud sync needs it. */
   let cacheReady: Promise<void> = Promise.resolve();
+  let cacheLoadedFor: CryptoKey | null = null;
+  function ensureDecryptCache() {
+    const key = dek;
+    const keyId = dekKeyId;
+    if (!key || !keyId || cacheLoadedFor === key) return;
+    cacheLoadedFor = key;
+    cacheReady = loadDecrypted(uid)
+      .then((saved) => {
+        if (dek !== key) return;
+        const prefix = `${keyId}|`;
+        const stale: string[] = [];
+        for (const [k, v] of saved) {
+          if (k.startsWith(prefix)) decryptCache.set(k.slice(prefix.length), v);
+          else stale.push(k);
+        }
+        if (stale.length) void saveDecrypted(uid, [], stale).catch(() => {});
+      })
+      .catch(() => {});
+  }
   /** Tidy-ups already queued this session, so a rejected one isn't retried in a loop. */
   const attempted = new Set<string>();
 
@@ -874,6 +898,7 @@ export function startSync(opts: {
     snapshotTimer = null;
     if (deletionTimer) clearTimeout(deletionTimer);
     deletionTimer = null;
+    cancelDeferredConnect();
     releaseTabLock?.();
     lockAbort?.abort();
   };
@@ -1177,6 +1202,7 @@ export function startSync(opts: {
     const logs = [...cloudLogDocs].map(([id, data]) => ({ id, data }));
     // Decryption is async: snapshots are processed in order and a stale result is dropped.
     // Not merged with this device's copy before that's loaded.
+    ensureDecryptCache();
     Promise.all([cacheReady, localReady()])
       .then(() => decodeRemote(key, uid, meds, logs, decryptCache, { keyId, memo: decodeMemo }))
       .then((decoded) => {
@@ -1318,6 +1344,7 @@ export function startSync(opts: {
     // Only once the server has confirmed this device's key is the account's current key: a key
     // kept from before a reset elsewhere must not upload, or treat the reset cloud as the truth.
     if (!ctx || stopped || paused || dataUnsubs.length || !dek || dekKeyId !== confirmedKeyId) return;
+    ensureDecryptCache();
     const { db, fs } = ctx;
     const onErr = (e: unknown) => setData({ state: 'error', message: describeError(e) });
     dataUnsubs = [
@@ -1357,19 +1384,8 @@ export function startSync(opts: {
     setEncryptionMarker(uid, true);
     decryptCache.clear();
     decodeMemo = newDecodeMemo();
-    // Items decrypted on earlier launches (with this key) don't need decrypting again.
-    cacheReady = loadDecrypted(uid)
-      .then((saved) => {
-        if (dek !== key) return;
-        const prefix = `${keyId}|`;
-        const stale: string[] = [];
-        for (const [k, v] of saved) {
-          if (k.startsWith(prefix)) decryptCache.set(k.slice(prefix.length), v);
-          else stale.push(k);
-        }
-        if (stale.length) void saveDecrypted(uid, [], stale).catch(() => {});
-      })
-      .catch(() => {});
+    cacheLoadedFor = null;
+    cacheReady = Promise.resolve();
     dataState = { state: 'connecting' };
     emit();
     flush(); // edits made while locked, or left over from a previous session
@@ -1383,6 +1399,8 @@ export function startSync(opts: {
     dekStored = false;
     decryptCache.clear();
     decodeMemo = newDecodeMemo();
+    cacheLoadedFor = null;
+    cacheReady = Promise.resolve();
     // Decrypted cloud items saved on this device: being locked means they can't be read here.
     void clearDecrypted(uid);
     dataWarning = undefined;
@@ -1688,7 +1706,19 @@ export function startSync(opts: {
 
   /** Open Firestore and watch the settings (again, after a failure). */
   let connecting = false;
+  let deferredRaf: number | null = null;
+  let deferredFallback: ReturnType<typeof setTimeout> | null = null;
+  let deferredTimer: ReturnType<typeof setTimeout> | null = null;
+  function cancelDeferredConnect() {
+    if (deferredRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(deferredRaf);
+    deferredRaf = null;
+    if (deferredFallback !== null) clearTimeout(deferredFallback);
+    deferredFallback = null;
+    if (deferredTimer !== null) clearTimeout(deferredTimer);
+    deferredTimer = null;
+  }
   function connect() {
+    cancelDeferredConnect();
     if (stopped || connecting) return;
     connecting = true;
     // The settings are watched once the stored key is known, so they don't report "locked" first.
@@ -1706,6 +1736,26 @@ export function startSync(opts: {
       .finally(() => {
         connecting = false;
       });
+  }
+  function scheduleConnectAfterPaint() {
+    if (stopped || connecting) return;
+    let fired = false;
+    const go = () => {
+      if (fired || stopped) return;
+      fired = true;
+      cancelDeferredConnect();
+      deferredTimer = setTimeout(() => {
+        deferredTimer = null;
+        if (!stopped) connect();
+      }, 0);
+    };
+    // Wait for first paint, or 100 ms if the tab is hidden (rAF is paused in background tabs).
+    if (typeof requestAnimationFrame === 'function') {
+      deferredRaf = requestAnimationFrame(go);
+      deferredFallback = setTimeout(go, 100);
+    } else {
+      go();
+    }
   }
   /** Just set up (or reset) the account's settings: watch them again if that had failed. */
   function resumeMeta() {
@@ -1731,14 +1781,29 @@ export function startSync(opts: {
   if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
 
   // ---------- start ----------
-  emit();
-  watchOrphans();
-  // This device's stored key unlocks it right away (offline too), without waiting for Firestore.
-  // (Not while this tab is still securing the local copy after a sign-out elsewhere: see secureLocalCopy.)
-  const keyLoaded = localCopySettled(uid).then(() => loadDeviceKey(uid)).then((stored) => {
-    if (stored && !stopped && !dek) setKey(stored.key, stored.keyId);
-  });
-  connect();
+  let keyLoaded: Promise<void>;
+  if (opts.initialKey) {
+    // Device key was already read during launch preload: start unlocked on tick 0 with zero flash.
+    dek = opts.initialKey.key;
+    dekKeyId = opts.initialKey.keyId;
+    dekStored = true;
+    lock = 'unlocked';
+    setEncryptionMarker(uid, true);
+    dataState = { state: 'connecting' };
+    emit();
+    watchOrphans();
+    keyLoaded = Promise.resolve();
+  } else {
+    emit();
+    watchOrphans();
+    // This device's stored key unlocks it right away (offline too), without waiting for Firestore.
+    // (Not while this tab is still securing the local copy after a sign-out elsewhere: see secureLocalCopy.)
+    keyLoaded = localCopySettled(uid).then(() => loadDeviceKey(uid)).then((stored) => {
+      if (stored && !stopped && !dek) setKey(stored.key, stored.keyId);
+    });
+  }
+  if (opts.deferConnect) scheduleConnectAfterPaint();
+  else connect();
 
   // ---------- key actions ----------
   const need = () => {
@@ -1849,6 +1914,7 @@ export function startSync(opts: {
         // other writes of this account (it keeps them across launches, e.g. ones whose queue entry
         // couldn't be stored): those must be confirmed too, so it has to be open to ask. With none
         // waiting it answers at once, offline too.
+        if (step.kind === 'done' && !ctx && !connecting && !metaError) connect();
         if (step.kind === 'done' && !ctx && metaError) {
           return fail(c.online ? 'error' : 'offline', `Cloud sync couldn't start on this device. ${metaError}`);
         }

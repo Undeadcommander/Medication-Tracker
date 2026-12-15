@@ -23,7 +23,7 @@ import {
   stopAccountReminders,
   wipeAfterAccountDeleted,
 } from './lib/account';
-import { clearSession, completeRedirectSignIn, loadSession, saveSession, signOut, watchAuth, type User } from './lib/auth';
+import { clearSession, completeRedirectSignIn, lastSignInAttempt, loadSession, saveSession, signOut, watchAuth, type User } from './lib/auth';
 import {
   claimPendingTakes,
   getPushState,
@@ -48,9 +48,9 @@ import {
   resumeAccount,
   whenSignOutEnds,
 } from './lib/session';
-import { useAppData } from './lib/store';
+import { discardLaunchLoad, useAppData, wasPreloadedAtLaunch } from './lib/store';
 import { encryptionMarker } from './lib/sync';
-import { mergeAppData } from './lib/vault';
+import { mergeAppData } from './lib/mergeData';
 
 type Dialog =
   | { kind: 'add' }
@@ -231,6 +231,9 @@ export default function App() {
     // Also by the mark this tab took the account up with: the news may have reached the tracker
     // before this was listening (its effects run first).
     checkShown();
+    // Release any launch preload that didn't match the session App opened with (e.g. account was
+    // deleted or signed out between main.tsx and App mount) so channels and data aren't kept around.
+    discardLaunchLoad(shownRef.current?.user.id);
     // Not shown because another tab is signing it out: come back if that stops.
     const saved = loadSession();
     if (!shownRef.current && saved && isSigningOut(saved.id)) leaveFor(saved.id);
@@ -372,11 +375,45 @@ export default function App() {
       });
     };
     // A guest's app doesn't need Firebase to open, so its code (a large download and start-up) waits
-    // until the app is up instead of competing with loading it. Signed-in sessions start it now.
-    if (shownRef.current?.user.provider === 'guest') {
+    // until the app is up instead of competing with loading it. Returning signed-in sessions that
+    // already hydrated locally let the first frame paint before loading Firebase Auth.
+    const initialUser = shownRef.current?.user;
+    if (initialUser?.provider === 'guest') {
       const t = setTimeout(start, GUEST_FIREBASE_DELAY_MS);
       return () => {
         clearTimeout(t);
+        stopWatching?.();
+      };
+    }
+    if (initialUser?.provider === 'google' && wasPreloadedAtLaunch(initialUser.id) && lastSignInAttempt()?.result !== 'started') {
+      let raf: number | null = null;
+      let fallback: ReturnType<typeof setTimeout> | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let fired = false;
+      const fire = () => {
+        if (fired) return;
+        fired = true;
+        if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+        if (fallback !== null) clearTimeout(fallback);
+        raf = null;
+        fallback = null;
+        timer = setTimeout(() => {
+          timer = null;
+          start();
+        }, 0);
+      };
+      // Wait for first paint, or 100 ms if the tab is hidden (rAF is paused in background tabs).
+      if (typeof requestAnimationFrame === 'function') {
+        raf = requestAnimationFrame(fire);
+        fallback = setTimeout(fire, 100);
+      } else {
+        fire();
+      }
+      return () => {
+        fired = true;
+        if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+        if (fallback !== null) clearTimeout(fallback);
+        if (timer !== null) clearTimeout(timer);
         stopWatching?.();
       };
     }
