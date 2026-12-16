@@ -165,11 +165,25 @@
 .account-button[aria-expanded='true'] {
   border-color: var(--primary);
 }
+.avatar-wrap {
+  position: relative;
+  display: block;
+  flex: none;
+}
 .avatar {
   display: block;
+  flex: none;
   border-radius: 999px;
   object-fit: cover;
   background: var(--surface-2);
+}
+.avatar-remote {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+.avatar-remote.loaded {
+  opacity: 1;
 }
 .avatar-fallback {
   display: grid;

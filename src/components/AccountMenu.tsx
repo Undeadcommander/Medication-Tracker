@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { initials, type User } from '../lib/auth';
+import { clearCachedAvatar, evictAvatarSwEntry, readCachedAvatar, warmCachedAvatar } from '../lib/avatarCache';
 import type { SyncStatus } from '../lib/sync';
 
 interface Props {
@@ -15,26 +16,90 @@ interface Props {
 }
 
 export function Avatar({ user, size = 36 }: { user: User; size?: number }) {
+  const avatarKey = `${user.id}\0${user.picture ?? ''}`;
+  const [prevKey, setPrevKey] = useState(avatarKey);
+  const [cachedSrc, setCachedSrc] = useState<string | null>(() => readCachedAvatar(user.id, user.picture));
+  const [loaded, setLoaded] = useState(() => Boolean(cachedSrc));
   const [broken, setBroken] = useState(false);
-  useEffect(() => setBroken(false), [user.picture]);
-  if (user.picture && !broken) {
-    return (
-      <img
-        className="avatar"
-        src={user.picture}
-        alt=""
-        width={size}
-        height={size}
-        referrerPolicy="no-referrer"
-        onError={() => setBroken(true)}
-      />
-    );
+  const keyRef = useRef(avatarKey);
+  const imgRef = useRef<HTMLImageElement>(null);
+  keyRef.current = avatarKey;
+
+  // Adjust synchronously during render when user/picture changes (avoids both a mount-time reset
+  // that flickers memory-cached images and a 1-frame stale avatar on picture change).
+  if (prevKey !== avatarKey) {
+    const hit = readCachedAvatar(user.id, user.picture);
+    setPrevKey(avatarKey);
+    setCachedSrc(hit);
+    setLoaded(Boolean(hit));
+    setBroken(false);
   }
-  return (
+
+  // If a remote <img> was already synchronously complete from memory cache, mark it loaded right away.
+  useEffect(() => {
+    if (cachedSrc || loaded || broken || !user.picture) return;
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoaded(true);
+      void warmCachedAvatar(user.id, user.picture);
+    }
+  }, [cachedSrc, loaded, broken, user.id, user.picture]);
+
+  const fallback = (
     <span className="avatar avatar-fallback" style={{ width: size, height: size, fontSize: size * 0.4 }} aria-hidden>
       {user.provider === 'guest' ? '👤' : initials(user.name)}
     </span>
   );
+
+  if (user.picture && !broken) {
+    if (cachedSrc) {
+      return (
+        <img
+          className="avatar"
+          src={cachedSrc}
+          alt=""
+          width={size}
+          height={size}
+          decoding="sync"
+          onError={() => {
+            clearCachedAvatar();
+            setCachedSrc(null);
+            setLoaded(false);
+          }}
+        />
+      );
+    }
+    // Uncached remote photo: show initials immediately underneath instead of a blank grey circle,
+    // and cache a compact local data: URL once loaded so future launches paint in 0 ms.
+    const url = user.picture;
+    const uid = user.id;
+    const expectedKey = avatarKey;
+    return (
+      <span className="avatar-wrap" style={{ width: size, height: size }}>
+        {!loaded && fallback}
+        <img
+          ref={imgRef}
+          className={`avatar avatar-remote${loaded ? ' loaded' : ''}`}
+          src={url}
+          alt=""
+          width={size}
+          height={size}
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onLoad={() => {
+            if (keyRef.current !== expectedKey) return;
+            setLoaded(true);
+            void warmCachedAvatar(uid, url);
+          }}
+          onError={() => {
+            evictAvatarSwEntry(url);
+            if (keyRef.current === expectedKey) setBroken(true);
+          }}
+        />
+      </span>
+    );
+  }
+  return fallback;
 }
 
 const SYNC_TEXT: Record<SyncStatus['state'], string> = {

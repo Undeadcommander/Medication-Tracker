@@ -2,6 +2,7 @@
 // the Google sign-in account in Firebase Authentication, and this device's copy (local data, sync
 // keys, the Firestore offline cache and reminders).
 import { clearSession, deleteFirebaseUser, loadSession, reauthenticateForDeletion, signOut, type User } from './auth';
+import { clearCachedAvatar } from './avatarCache';
 import { clearDrugInfoCache } from './drugCache';
 import { disablePush, forgetReminderState, stopLocalReminders, syncReminders } from './push';
 import {
@@ -388,6 +389,7 @@ async function removeLeftovers(userId: string): Promise<void> {
   await deleteLocalData(userId); // (rejects if it couldn't be: then it isn't marked wiped)
   const synced = userId.startsWith('firebase:');
   if (synced) await forgetSyncState(userId.slice('firebase:'.length));
+  clearCachedAvatar(userId);
   clearDrugInfoCache(); // names of the medications looked up here (only this app's)
   if (synced) {
     // The Firestore offline cache (only this app's) is shared by every account, so it's cleared
@@ -412,6 +414,7 @@ async function removeSignOutLeftovers(userId: string): Promise<void> {
   await deleteLocalData(userId); // (rejects if it couldn't be: then it stays noted)
   const synced = userId.startsWith('firebase:');
   if (synced) await forgetSyncState(userId.slice('firebase:'.length));
+  clearCachedAvatar(userId);
   clearDrugInfoCache();
   if (synced) {
     // (In case clearing it was what failed; as for a deletion, see removeLeftovers.)

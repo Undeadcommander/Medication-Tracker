@@ -397,6 +397,8 @@ function makeFakeCaches(initial?: Record<string, Record<string, unknown>>) {
     return {
       match: vi.fn(async (key: string) => map!.get(key)),
       put: vi.fn(async (key: string, value: unknown) => void map!.set(key, value)),
+      keys: vi.fn(async () => [...map!.keys()].map((url) => ({ url }))),
+      delete: vi.fn(async (req: { url: string } | string) => map!.delete(typeof req === 'string' ? req : req.url)),
     };
   });
   return {
@@ -621,5 +623,81 @@ describe('public/sw.js app-shell caching', () => {
     expect(await fire()).toBe(cachedJs);
     expect(await fire()).toBe(cachedJs);
     expect(caches.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('serves Google profile pictures cache-first in a 1-entry avatar cache without blocking first paint or caching bad responses', async () => {
+    const avatar1 = 'https://lh3.googleusercontent.com/a/user1=s128-c';
+    const avatar2 = 'https://lh3.googleusercontent.com/a/user2=s128-c';
+    const avatarBad = 'https://lh3.googleusercontent.com/a/bad=s128-c';
+    const avatarRedir = 'https://lh3.googleusercontent.com/a/redir=s128-c';
+    const opaque1 = fakeResponse('img-1', { ok: false, type: 'opaque' });
+    const opaque2 = fakeResponse('img-2', { ok: false, type: 'opaque' });
+    const rateLimited = fakeResponse('rate-limited', { ok: false, type: 'cors' });
+    const redirected = fakeResponse('redir', { ok: true, redirected: true });
+    const caches = makeFakeCaches();
+    const fetchMock = vi.fn(async (req: { url: string }) => {
+      if (req.url === avatar1) return opaque1;
+      if (req.url === avatar2) return opaque2;
+      if (req.url === avatarBad) return rateLimited;
+      if (req.url === avatarRedir) return redirected;
+      throw new Error('offline');
+    });
+    const sw = loadSw({ scope, caches, fetch: fetchMock, precacheVersion: 'v1', precacheAssets: ['./'] });
+
+    const fireImg = async (url: string) => {
+      let responded: Promise<unknown> | undefined;
+      const waits: Promise<unknown>[] = [];
+      sw.listeners.fetch({
+        request: { url, method: 'GET', mode: 'no-cors', destination: 'image' },
+        respondWith: (p: Promise<unknown>) => (responded = p),
+        waitUntil: (p: Promise<unknown>) => waits.push(p),
+      });
+      const res = responded ? await responded : undefined;
+      await Promise.all(waits);
+      return { res, waitCount: waits.length };
+    };
+
+    // First image miss returns immediately and stores asynchronously via waitUntil.
+    const first = await fireImg(avatar1);
+    expect(first.res).toBe(opaque1);
+    expect(first.waitCount).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const avatarStore = caches.stores.get('dosely-avatar-/Medication-Tracker/')!;
+    expect(avatarStore.has(avatar1)).toBe(true);
+
+    // Second fetch serves the cached entry directly with zero network traffic (so offline works and 429 can't overwrite it).
+    fetchMock.mockRejectedValueOnce(new Error('offline'));
+    const hit = await fireImg(avatar1);
+    expect(hit.res).toEqual(expect.objectContaining({ body: 'img-1', type: 'opaque' }));
+    expect(hit.waitCount).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Non-ok CORS response and redirected response are returned but never stored over the good entry.
+    const bad = await fireImg(avatarBad);
+    expect(bad.res).toBe(rateLimited);
+    expect(avatarStore.has(avatarBad)).toBe(false);
+    expect(avatarStore.has(avatar1)).toBe(true);
+
+    const redir = await fireImg(avatarRedir);
+    expect(redir.res).toBe(redirected);
+    expect(avatarStore.has(avatarRedir)).toBe(false);
+    expect(avatarStore.has(avatar1)).toBe(true);
+
+    // A new valid avatar URL replaces the old entry so opaque cache entries never accumulate.
+    const second = await fireImg(avatar2);
+    expect(second.res).toBe(opaque2);
+    expect(avatarStore.has(avatar2)).toBe(true);
+    expect(avatarStore.has(avatar1)).toBe(false);
+
+    // Non-Google image hosts (including lookalike domains) and non-image CORS fetches are ignored.
+    for (const req of [
+      { url: avatar2, method: 'GET', mode: 'cors', destination: '' },
+      { url: 'https://evil-googleusercontent.com/a/x=s128-c', method: 'GET', mode: 'no-cors', destination: 'image' },
+      { url: 'https://example.com/avatar.png', method: 'GET', mode: 'no-cors', destination: 'image' },
+    ]) {
+      const respondWith = vi.fn();
+      sw.listeners.fetch({ request: req, respondWith });
+      expect(respondWith).not.toHaveBeenCalled();
+    }
   });
 });

@@ -20,6 +20,7 @@
 // (claimSignOut, an exclusive Web Lock held until it has finished or stopped). Otherwise two tabs
 // doing it at once would each stop the other, and neither would finish.
 
+export const SESSION_KEY = 'medtracker.session';
 const CHANNEL = 'medtracker-session';
 /**
  * Prefix of each account's sign-out marker ("medtracker.signingOut.<userId>"); on its own, the single

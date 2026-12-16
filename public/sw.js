@@ -17,6 +17,9 @@ const API = new URL(self.location.href).searchParams.get('api');
 // shared GitHub Pages origin (e.g. /Medication-Tracker/ and a staging fork) never evict each other.
 const CACHE_PREFIX = `dosely-shell-${SCOPE_URL.pathname}-`;
 const CACHE_NAME = `${CACHE_PREFIX}${PRECACHE_VERSION}`;
+// Dedicated scope-isolated cache for the signed-in Google avatar (kept across shell deploys,
+// capped to 1 entry, and cleared by clearSession() on sign-out / account deletion).
+const AVATAR_CACHE = `dosely-avatar-${SCOPE_URL.pathname}`;
 const CACHE_ENABLED = PRECACHE_VERSION !== 'dev' && PRECACHE_ASSETS.length > 0;
 
 // Keep the active Cache handle open in memory so sequential boot fetches don't re-open CacheStorage.
@@ -151,6 +154,38 @@ async function cacheFirst(cacheKey, request, storeOnMiss, checkPreviousCaches) {
   }
 }
 
+/**
+ * Cache-first storage for Google profile photos (fallback when CORS data-URL caching is unavailable).
+ * Google changes the photo URL whenever a user updates their avatar, so cache-first avoids
+ * background revalidation that could overwrite a good cached image with an opaque 429/5xx response.
+ * Keeps only the single latest photo URL so opaque responses never accumulate, and writes in the
+ * background via event.waitUntil so first paint isn't delayed by cache.put/delete.
+ */
+async function storeSingleAvatar(cache, cacheKey, res) {
+  try {
+    await cache.put(cacheKey, res);
+    if (typeof cache.keys === 'function') {
+      const existing = await cache.keys();
+      await Promise.all(existing.filter((r) => r.url !== cacheKey).map((r) => cache.delete(r)));
+    }
+  } catch {
+    /* quota full: ignore */
+  }
+}
+
+async function avatarCacheFirst(cacheKey, request, event) {
+  const cache = await caches.open(AVATAR_CACHE);
+  const cached = await cache.match(cacheKey);
+  if (cached) return cached;
+  const res = await fetch(request);
+  if (res && !res.redirected && (res.ok || res.type === 'opaque')) {
+    const storePromise = storeSingleAvatar(cache, cacheKey, res.clone());
+    if (event && typeof event.waitUntil === 'function') event.waitUntil(storePromise);
+    else void storePromise;
+  }
+  return res;
+}
+
 self.addEventListener('fetch', (event) => {
   if (!CACHE_ENABLED || typeof caches === 'undefined') return;
   const req = event.request;
@@ -160,6 +195,16 @@ self.addEventListener('fetch', (event) => {
   try {
     url = new URL(req.url);
   } catch {
+    return;
+  }
+  // Cache Google profile pictures (cache-first) so repeat launches never stall on cross-origin
+  // googleusercontent.com fetches, even if CORS data-URL caching wasn't available.
+  if (
+    req.destination === 'image' &&
+    url.protocol === 'https:' &&
+    (url.hostname === 'googleusercontent.com' || url.hostname.endsWith('.googleusercontent.com'))
+  ) {
+    event.respondWith(avatarCacheFirst(url.href, req, event).catch(() => fetch(req)));
     return;
   }
   if (url.origin !== SCOPE_URL.origin || !url.href.startsWith(SCOPE)) return;

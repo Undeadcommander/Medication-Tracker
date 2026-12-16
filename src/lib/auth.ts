@@ -4,6 +4,8 @@ import type { FirebaseApp } from 'firebase/app';
 import type { Auth, User as FirebaseUser } from 'firebase/auth';
 // Public Firebase web config (safe to commit: access is controlled by Firebase's authorized domains).
 import committedConfig from '../firebase-config.json';
+import { clearCachedAvatar } from './avatarCache';
+import { SESSION_KEY } from './session';
 
 export interface User {
   id: string;
@@ -48,8 +50,6 @@ const FIREBASE_APP_NAME = '[DEFAULT]';
  * apps on this origin (another project, or another app name) use their own.
  */
 export const FIRESTORE_STORAGE_PREFIX = `firestore/${FIREBASE_APP_NAME}/${firebaseConfig.projectId}/`;
-
-const SESSION_KEY = 'medtracker.session';
 
 // Firebase is loaded lazily so guests and unconfigured builds never download it. The sign-in
 // screen preloads it, so a tap can open Google's popup synchronously (Safari blocks popups that
@@ -138,10 +138,10 @@ export async function currentGoogleUser(): Promise<User | null> {
   return auth.currentUser ? toUser(auth.currentUser) : null;
 }
 
-/** Google serves 96px avatars by default; ask for a sharper one. */
+/** Google serves 96px avatars by default; 128px is sharp (~3× DPR) for 36–44px avatars while ~4× smaller than 256px. */
 function sharperPhoto(url: string | null): string | undefined {
   if (!url) return undefined;
-  return /googleusercontent\.com/.test(url) ? url.replace(/=s\d+(-c)?$/, '=s256-c') : url;
+  return /googleusercontent\.com/.test(url) ? url.replace(/=s\d+(-c)?$/, '=s128-c') : url;
 }
 
 function toUser(fb: FirebaseUser): User {
@@ -261,7 +261,8 @@ export function loadSession(): User | null {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const u = JSON.parse(raw) as User;
-    return u && typeof u.id === 'string' && typeof u.name === 'string' ? u : null;
+    if (!u || typeof u.id !== 'string' || typeof u.name !== 'string') return null;
+    return u.picture ? { ...u, picture: sharperPhoto(u.picture) } : u;
   } catch {
     return null;
   }
@@ -276,6 +277,7 @@ export function saveSession(user: User): void {
 }
 
 export function clearSession(): void {
+  clearCachedAvatar();
   try {
     localStorage.removeItem(SESSION_KEY);
   } catch {
