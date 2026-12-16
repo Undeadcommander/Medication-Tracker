@@ -591,4 +591,35 @@ describe('public/sw.js app-shell caching', () => {
     devSw.listeners.fetch({ request: { url: scope, method: 'GET', mode: 'navigate' }, respondWith: devRespondWith });
     expect(devRespondWith).not.toHaveBeenCalled();
   });
+
+  it('reuses the active cache handle across fetches and recovers if caches.open fails once', async () => {
+    const cachedJs = fakeResponse('console.log(1)');
+    const caches = makeFakeCaches({ [`${cachePrefix}v1`]: { [`${scope}assets/index-abc.js`]: cachedJs } });
+    const origOpen = caches.open;
+    let calls = 0;
+    caches.open = vi.fn(async (name: string) => {
+      calls++;
+      if (calls === 1) throw new Error('transient storage error');
+      return origOpen(name);
+    });
+    const netRes = fakeResponse('network-fallback');
+    const fetchMock = vi.fn(async () => netRes);
+    const sw = loadSw({ scope, caches, fetch: fetchMock, precacheVersion: 'v1', precacheAssets: ['./'] });
+
+    const fire = async () => {
+      let responded: Promise<unknown> | undefined;
+      sw.listeners.fetch({
+        request: { url: `${scope}assets/index-abc.js`, method: 'GET', mode: 'cors' },
+        respondWith: (p: Promise<unknown>) => (responded = p),
+      });
+      return await responded;
+    };
+
+    // First fetch hits transient caches.open error -> falls back to network and resets cached handle.
+    expect(await fire()).toBe(netRes);
+    // Second and third fetches reuse one single successful caches.open call.
+    expect(await fire()).toBe(cachedJs);
+    expect(await fire()).toBe(cachedJs);
+    expect(caches.open).toHaveBeenCalledTimes(2);
+  });
 });

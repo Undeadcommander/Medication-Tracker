@@ -13,6 +13,7 @@ import {
   hasChanges,
   isSealed,
   loadAccount,
+  loadSealed,
   LocalCopyLockedError,
   localDbAvailable,
   replaceAccount,
@@ -22,21 +23,37 @@ import {
 import { logsByMed, stampEdit, supplyOnHand, unitsPerDose } from './supply';
 import { accountDeletedSince, checkDeletedElsewhere, deletionMark, holdSession, isAccountDeleted, isSigningOut, pendingWipes } from './session';
 import { loadDeviceKey, type StoredKey } from './keyStore';
-import { legacyDataKey, sealLocal, unsealLocal, withLoadLock } from './localSeal';
-import {
-  discardIfSynced,
-  encryptionMarker,
-  localCopySettled,
-  preloadSync,
-  releaseSyncClient,
-  startSync,
-  type SyncHandle,
-  type UnlockedKey,
-  type SyncStatus,
-} from './sync';
-import { SyncCryptoError } from './syncCrypto';
-import { LOG_RETENTION_MS } from './syncOps';
-import { mergeAppData } from './mergeData';
+import { encryptionMarker as readEncryptionMarker } from './encryptionMarker';
+import type { SyncHandle, SyncStatus, UnlockedKey } from './sync';
+
+/** Dose history is kept for a year (mirrors syncOps.LOG_RETENTION_MS without pulling syncOps into boot). */
+const LOG_RETENTION_MS = 366 * 86_400_000;
+
+/** One tab at a time loads, seals or unseals an account's local copy (mirrors localSeal.withLoadLock). */
+function withLoadLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  return locks ? locks.request(`medtracker-load-${userId}`, fn) : fn();
+}
+
+type SyncModule = typeof import('./sync');
+let syncMod: SyncModule | null = null;
+let syncModPromise: Promise<SyncModule> | null = null;
+function loadSync(): Promise<SyncModule> {
+  if (syncMod) return Promise.resolve(syncMod);
+  syncModPromise ??= import('./sync').then(
+    (m) => (syncMod = m),
+    (e) => {
+      syncModPromise = null;
+      throw e;
+    },
+  );
+  return syncModPromise;
+}
+
+/** Encryption marker for `uid`, deferring to ./sync once loaded so test mocks on ./sync still apply. */
+function markerFor(uid: string): 'on' | 'off' | null {
+  return syncMod ? syncMod.encryptionMarker(uid) : readEncryptionMarker(uid);
+}
 
 export const EMPTY_DATA: AppData = { version: 1, medications: [], doseLogs: [] };
 
@@ -48,7 +65,7 @@ export function newId(): string {
 
 // ---------- legacy localStorage copy (read once to migrate; also the fallback without IndexedDB) ----------
 
-const legacyKey = legacyDataKey;
+const legacyKey = (userId: string) => `medtracker.data.${userId}`;
 
 function parseData(raw: string | null): AppData | null {
   try {
@@ -112,6 +129,12 @@ let launchLoad: {
   /** True when the account needed a stored device key before reading local data. */
   encrypted: boolean;
   ready: Promise<void>;
+  /** In-flight stored-key read (reused by startSync so medtracker-keys isn't opened twice). */
+  keyPromise: Promise<StoredKey | null> | null;
+  /** True once the preload finished reading medtracker-keys and confirmed no key is stored here. */
+  keyConfirmedMissing: boolean;
+  /** Stored key resolved during preload (available even while loadForUser is still running). */
+  unlockedKey: StoredKey | null;
   result: ReturnType<typeof loadForUser> | null;
   settled: LaunchSettled | null;
   /** Other tabs' edits that arrived before the app was listening for them. */
@@ -162,13 +185,16 @@ export function preloadLaunchData(userId: string, syncUid?: string): Promise<voi
   const messages: TabMessage[] = [];
   const ch = dataChannel();
   const keyCh = syncUid && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('medtracker-keys') : null;
-  const marker = syncUid ? encryptionMarker(syncUid) : 'off';
+  const marker = syncUid ? markerFor(syncUid) : 'off';
   const encrypted = Boolean(syncUid && marker !== 'off');
   const entry = {
     userId,
     syncUid,
     encrypted,
     ready: Promise.resolve(),
+    keyPromise: null as Promise<StoredKey | null> | null,
+    keyConfirmedMissing: false,
+    unlockedKey: null as StoredKey | null,
     result: null as ReturnType<typeof loadForUser> | null,
     settled: null as LaunchSettled | null,
     messages,
@@ -218,10 +244,22 @@ export function preloadLaunchData(userId: string, syncUid?: string): Promise<voi
       .catch(() => {});
   } else {
     // Encrypted (or unknown) Google account: verify stored device key FIRST; never read data if locked.
-    entry.ready = localCopySettled(syncUid!)
-      .then(() => loadDeviceKey(syncUid!))
+    // Warm the medtracker-data IndexedDB connection in parallel (opens the handle only; reads ZERO
+    // records) so cold mobile/low-end launches overlap the two IDB opens instead of serializing them.
+    void localDbAvailable().catch(() => {});
+    // On a cold page launch syncMod is null because no in-tab secureLocalCopy can have started yet;
+    // once sync.ts has loaded in this tab, wait for any in-flight secureLocalCopy to finish first.
+    const waitSettled = syncMod ? syncMod.localCopySettled(syncUid!) : Promise.resolve();
+    const keyPromise = waitSettled.then(() => loadDeviceKey(syncUid!));
+    entry.keyPromise = keyPromise;
+    entry.ready = keyPromise
       .then((stored) => {
-        if (!stored || entry.taken || !stillValid()) return;
+        if (!stored) {
+          entry.keyConfirmedMissing = true;
+          return;
+        }
+        entry.unlockedKey = stored;
+        if (entry.taken || !stillValid()) return;
         const unlocked = {
           uid: syncUid!,
           key: (): UnlockedKey | null => (stillValid() ? { key: stored.key, keyId: stored.keyId, stored: true } : null),
@@ -261,8 +299,21 @@ function isLaunchInvalidated(userId: string, syncUid?: string): boolean {
   return Boolean(launchLoad && launchLoad.userId === userId && launchLoad.syncUid === syncUid && launchLoad.invalidated);
 }
 
+/** True if launch preload already checked medtracker-keys and confirmed no device key is stored. */
+function isPreloadKeyMissing(userId: string, syncUid?: string): boolean {
+  const l = launchLoad;
+  return Boolean(l && l.userId === userId && l.syncUid === syncUid && !l.invalidated && l.keyConfirmedMissing);
+}
+
+/** Peek the in-flight key promise from launch preload so startSync doesn't open medtracker-keys twice. */
+function peekLaunchKeyPromise(userId: string, syncUid?: string): Promise<StoredKey | null> | undefined {
+  const l = launchLoad;
+  if (!l || l.userId !== userId || l.syncUid !== syncUid || l.invalidated || !l.keyPromise) return undefined;
+  return l.keyPromise;
+}
+
 /** The launch load, if it's for `userId` and still valid (taken once: later loads read again). */
-function takeLaunchLoad(userId: string, syncUid?: string): NonNullable<typeof launchLoad> | null {
+function takeLaunchLoad(userId: string, syncUid?: string, expectedKeyId?: string): NonNullable<typeof launchLoad> | null {
   const l = launchLoad;
   launchLoad = null;
   if (l) {
@@ -273,9 +324,13 @@ function takeLaunchLoad(userId: string, syncUid?: string): NonNullable<typeof la
     if (l) l.discarded = true;
     return null;
   }
-  // An encrypted preload that hasn't settled yet is discarded so useAppData loads with the sync
-  // handle's own key instead of racing or running a duplicate loadForUser.
+  // An encrypted preload that hasn't settled yet can only be adopted if it already verified the
+  // exact same device key and started loadForUser; otherwise discard so useAppData loads cleanly
+  // with the sync handle's own key without duplicating loadForUser.
   if (l.encrypted && !l.settled) {
+    if (l.result && l.unlockedKey && expectedKeyId && l.unlockedKey.keyId === expectedKeyId) {
+      return l;
+    }
     l.discarded = true;
     return null;
   }
@@ -327,7 +382,9 @@ async function loadForUser(
   // Without a stored key to go by: whether the copy was already locked when this load began.
   const sealedBefore = unlocked && !unlocked.key()?.stored ? isSealed(userId).catch(() => true) : null;
   // Not while this account's copy is still being locked after a sign-out elsewhere.
-  if (unlocked) await localCopySettled(unlocked.uid);
+  // (syncMod is null only during initial cold launch preload before sync.ts loads, when no in-tab
+  // secureLocalCopy can exist; any live sync handle means syncMod is already populated.)
+  if (unlocked && syncMod) await syncMod.localCopySettled(unlocked.uid);
   if (!(await localDbAvailable())) return { data: readLegacy(userId) ?? EMPTY_DATA, persistent: false };
   // One tab at a time per account, so two tabs opening together can't both migrate or adopt.
   return withLoadLock(userId, async () => {
@@ -346,7 +403,15 @@ async function loadForUser(
       if (!unlocked.wanted() || unlocked.key()?.key !== k.key) throw new LoadAbandonedError();
       if (lockedSince) throw new LocalCopyLockedError();
       // First, so a guest's data is only taken over if the account really has none.
-      await unsealLocal(userId, unlocked.uid, k.key, k.keyId).catch(() => {});
+      // Common unlocked launch has no sealed copy and no sealed mark: skip importing localSeal.
+      const [sealed, marked] = await Promise.all([
+        loadSealed(userId, k.keyId).catch(() => undefined),
+        isSealed(userId).catch(() => true),
+      ]);
+      if (sealed !== undefined || marked) {
+        const { unsealLocal } = await import('./localSeal');
+        await unsealLocal(userId, unlocked.uid, k.key, k.keyId).catch(() => {});
+      }
     }
     return { data: await loadAndTidy(userId, wanted), persistent: true };
   });
@@ -365,7 +430,7 @@ export function dataAccess(syncUid: string | undefined, status: SyncStatus | nul
   const lock = status?.lock ?? 'checking';
   if (lock === 'unlocked') return 'open';
   if (lock === 'locked') return 'locked';
-  const marker = encryptionMarker(syncUid);
+  const marker = markerFor(syncUid);
   // Encryption was on but its settings are gone from the cloud: set it up again first.
   if (lock === 'needs-setup') return marker === 'on' ? 'locked' : 'open';
   return marker === 'off' ? 'open' : 'checking';
@@ -408,7 +473,12 @@ async function loadAndTidy(userId: string, wanted: () => boolean = () => true): 
   // A localStorage copy: from an older version, or saved here while IndexedDB couldn't be used.
   const legacy = readLegacy(userId);
   if (legacy && !empty(legacy)) {
-    data = empty(data) ? legacy : mergeAppData(data, legacy);
+    if (empty(data)) {
+      data = legacy;
+    } else {
+      const { mergeAppData } = await import('./mergeData');
+      data = mergeAppData(data, legacy);
+    }
     await replaceAccount(userId, data);
     unmerge(userId);
   }
@@ -571,6 +641,11 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
   // Non-destructive read of launch preload (settled before mount in main.tsx): hydrates render #1
   // with real medications so there is zero "Checking cloud sync…" or "Loading…" flash.
   const [hydratedOnMount] = useState<LaunchSettled | null>(() => peekLaunchHydration(userId, syncUid));
+  const [preloadConfirmedLocked] = useState(() => Boolean(syncUid && isPreloadKeyMissing(userId, syncUid)));
+  const preloadKeyRef = useRef<Promise<StoredKey | null> | undefined>(undefined);
+  if (preloadKeyRef.current === undefined && syncUid && !hydratedOnMount) {
+    preloadKeyRef.current = peekLaunchKeyPromise(userId, syncUid);
+  }
   const [data, setDataState] = useState<AppData>(() => hydratedOnMount?.data ?? EMPTY_DATA);
   const [loaded, setLoaded] = useState(() => Boolean(hydratedOnMount));
   const [saveError, setSaveError] = useState(false);
@@ -604,6 +679,8 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
   /** A save failed: the next one writes everything, so nothing it missed is lost. */
   const dirtyRef = useRef(false);
   const syncRef = useRef<SyncHandle | null>(null);
+  /** Edits committed on a hydrated Google launch before loadSync() resolves: handed to sync once it starts. */
+  const pendingSyncPushesRef = useRef<Array<{ prev: AppData; next: AppData; saved: Promise<boolean> }>>([]);
   const [syncControls, setSyncControls] = useState<SyncHandle | null>(null);
   const onAccountDeletedRef = useRef(onAccountDeleted);
   onAccountDeletedRef.current = onAccountDeleted;
@@ -714,15 +791,20 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       show(next);
       // Queued for upload only once it's saved here (not at all if that's refused).
       const saved = persist(prev, next, true);
-      syncRef.current?.push(prev, next, saved);
+      if (syncRef.current) {
+        syncRef.current.push(prev, next, saved);
+      } else if (syncUid) {
+        // Hydrated launch: sync.ts is still importing; hand over as soon as startSync returns.
+        pendingSyncPushesRef.current.push({ prev, next, saved });
+      }
       const handedOver = saved.then(() => {}); // (after sync has it, see push)
       savingRef.current = Promise.all([savingRef.current, handedOver]);
     },
-    [show, persist, ended],
+    [show, persist, ended, syncUid],
   );
 
-  // Cloud sync. Started straight away: it tells whether the account is locked. Cloud data is only
-  // merged in once this device's copy has loaded (localReady), so the first merge sees it.
+  // Cloud sync. Loaded lazily so guests never parse sync.ts, and returning Google accounts start
+  // syncing right after local startup settles without competing with cold IndexedDB reads.
   useEffect(() => {
     if (endedRef.current) return;
     if (!syncUid) {
@@ -730,51 +812,143 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       setSyncControls(null);
       return;
     }
+    let cancelled = false;
+    let handle: SyncHandle | null = null;
     // Only pass the preloaded key while still in the initial non-reloaded mount and not invalidated.
     const initialKey =
       !needsLoadRef.current && hydratedOnMount?.unlockedKey && !isLaunchInvalidated(userId, syncUid)
         ? hydratedOnMount.unlockedKey
         : undefined;
-    const handle = startSync({
-      uid: syncUid,
-      getLocal: () => dataRef.current,
-      applyRemote,
-      onStatus: setSyncStatus,
-      onAccountDeleted: () => onAccountDeletedRef.current?.(),
-      // Signed out, or deleted in any tab (told or not): nothing more is queued, kept or uploaded.
-      isEnded: () => endedFnRef.current(),
-      localReady: () => readyRef.current!.promise,
-      localHidden: () => !loadedRef.current,
-      initialKey,
-      deferConnect: Boolean(hydratedOnMount && (!hydratedOnMount.unlockedKey || initialKey)),
-      sealLocal: async (key, keyId, { elsewhere = false, unless, onSealed } = {}) => {
-        // Stop showing and saving the data first, so nothing readable is written back afterwards.
-        loadedRef.current = false;
-        setSealing(true);
-        setLockError(null);
-        lockedOutRef.current = false;
-        try {
-          // Without IndexedDB it can't be kept encrypted here: then only if the cloud has all of it
-          // (it's removed, and comes back once unlocked).
-          const sealed = await sealLocal(userId, syncUid, key, keyId, { unless, sealed: onSealed });
-          if (!sealed && !(await discardIfSynced(userId, syncUid))) throw new Error("This device's copy can't be encrypted here.");
-        } catch (e) {
-          // Nothing was changed: it stays unlocked (see forgetKey), so show the data again.
-          setSealing(false);
-          setReloads((n) => n + 1);
-          if (!elsewhere) setLockError(new SyncCryptoError('lock-failed').message);
-          throw e;
+    const preloadKey = !initialKey && !isLaunchInvalidated(userId, syncUid) ? preloadKeyRef.current : undefined;
+    const deferConnect: boolean | 'when-open' =
+      hydratedOnMount && (!hydratedOnMount.unlockedKey || initialKey)
+        ? true
+        : preloadConfirmedLocked
+          ? false
+          : 'when-open';
+    // Bridge the medtracker-keys channel from mount until sync.startSync attaches its own listener,
+    // because takeLaunchLoad() closes the preload channel on commit while loadSync() is still async.
+    let keyChangedDuringImport = false;
+    const bridgeKeyCh = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('medtracker-keys') : null;
+    const onBridgeKey = (e: MessageEvent<{ uid?: string }>) => {
+      const target = e.data?.uid;
+      if (target === syncUid || target === '*') {
+        keyChangedDuringImport = true;
+        if (hydratedOnMount?.unlockedKey) {
+          pendingSyncPushesRef.current = [];
+          needsLoadRef.current = true;
+          loadedRef.current = false;
+          setLoaded(false);
+          setSyncStatus(null);
+          show(EMPTY_DATA);
+          if (readyRef.current!.done) readyRef.current = deferred();
         }
-      },
-    });
-    syncRef.current = handle;
-    setSyncControls(handle);
-    return () => {
-      handle.stop();
-      if (syncRef.current === handle) syncRef.current = null;
-      setSyncControls((h) => (h === handle ? null : h));
+      }
     };
-  }, [userId, syncUid, applyRemote]);
+    bridgeKeyCh?.addEventListener('message', onBridgeKey);
+    const closeBridge = () => {
+      bridgeKeyCh?.removeEventListener('message', onBridgeKey);
+      bridgeKeyCh?.close();
+    };
+    void loadSync().then(
+      (sync) => {
+        if (cancelled || endedRef.current) {
+          closeBridge();
+          return;
+        }
+        // Re-check invalidation after the async import in case another tab locked/changed keys meanwhile.
+        const invalidatedNow = keyChangedDuringImport || isLaunchInvalidated(userId, syncUid);
+        const effectiveInitialKey = invalidatedNow ? undefined : initialKey;
+        const effectivePreloadKey = invalidatedNow ? undefined : preloadKey;
+        const effectiveDefer: boolean | 'when-open' = invalidatedNow
+          ? 'when-open'
+          : effectiveInitialKey
+            ? true
+            : deferConnect;
+        if (invalidatedNow && hydratedOnMount?.unlockedKey) {
+          pendingSyncPushesRef.current = [];
+          needsLoadRef.current = true;
+          loadedRef.current = false;
+          setLoaded(false);
+          setSyncStatus(null);
+          show(EMPTY_DATA);
+          if (readyRef.current!.done) readyRef.current = deferred();
+        }
+        handle = sync.startSync({
+          uid: syncUid,
+          getLocal: () => dataRef.current,
+          applyRemote,
+          onStatus: setSyncStatus,
+          onAccountDeleted: () => onAccountDeletedRef.current?.(),
+          // Signed out, or deleted in any tab (told or not): nothing more is queued, kept or uploaded.
+          isEnded: () => endedFnRef.current(),
+          localReady: () => readyRef.current!.promise,
+          localHidden: () => !loadedRef.current,
+          initialKey: effectiveInitialKey,
+          preloadKey: effectivePreloadKey,
+          deferConnect: effectiveDefer,
+          sealLocal: async (key, keyId, { elsewhere = false, unless, onSealed } = {}) => {
+            // Stop showing and saving the data first, so nothing readable is written back afterwards.
+            loadedRef.current = false;
+            setSealing(true);
+            setLockError(null);
+            lockedOutRef.current = false;
+            try {
+              // Without IndexedDB it can't be kept encrypted here: then only if the cloud has all of it
+              // (it's removed, and comes back once unlocked).
+              const { sealLocal } = await import('./localSeal');
+              const sealed = await sealLocal(userId, syncUid, key, keyId, { unless, sealed: onSealed });
+              if (!sealed && !(await sync.discardIfSynced(userId, syncUid))) {
+                throw new Error("This device's copy can't be encrypted here.");
+              }
+            } catch (e) {
+              // Nothing was changed: it stays unlocked (see forgetKey), so show the data again.
+              setSealing(false);
+              setReloads((n) => n + 1);
+              if (!elsewhere) {
+                setLockError(
+                  "Dosely couldn't encrypt this device's copy of your data, so the key wasn't forgotten and this device is still unlocked. Try again, or sign out instead.",
+                );
+              }
+              throw e;
+            }
+          },
+        });
+        // startSync has synchronously attached its own medtracker-keys listener: safe to close the bridge.
+        closeBridge();
+        syncRef.current = handle;
+        const earlyPushes = pendingSyncPushesRef.current;
+        if (earlyPushes.length) {
+          pendingSyncPushesRef.current = [];
+          if (!invalidatedNow) {
+            for (const p of earlyPushes) handle.push(p.prev, p.next, p.saved);
+          }
+        }
+        setSyncControls(handle);
+      },
+      () => {
+        closeBridge();
+        if (cancelled || endedRef.current) return;
+        setSyncStatus((prev) => ({
+          state: 'error',
+          lock: prev?.lock === 'unlocked' ? 'unlocked' : 'checking',
+          problem: 'connection',
+          message: "Couldn't load cloud sync. Check your connection and reload the page.",
+          cloudLoaded: false,
+        }));
+      },
+    );
+    return () => {
+      cancelled = true;
+      closeBridge();
+      pendingSyncPushesRef.current = [];
+      if (handle) {
+        handle.stop();
+        if (syncRef.current === handle) syncRef.current = null;
+        setSyncControls((h) => (h === handle ? null : h));
+      }
+    };
+  }, [userId, syncUid, applyRemote, hydratedOnMount, preloadConfirmedLocked, show]);
 
   // Done encrypting this device's copy: the lock (no longer unlocked) keeps it closed from here.
   const lock = syncStatus?.lock;
@@ -790,7 +964,11 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
   // Locked with a readable copy here and no key to encrypt it with (e.g. from before this was
   // done): remove it if the cloud has all of it. Unlocking brings it back.
   useEffect(() => {
-    if (lock === 'locked' && syncUid && !endedRef.current) void discardIfSynced(userId, syncUid);
+    if (lock === 'locked' && syncUid && !endedRef.current) {
+      void loadSync()
+        .then((s) => s.discardIfSynced(userId, syncUid))
+        .catch(() => {});
+    }
   }, [lock, userId, syncUid]);
 
   // Load once open, and follow edits made in this device's other tabs. Closed (locked): the data
@@ -869,7 +1047,7 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
     show(EMPTY_DATA);
     const handle = syncUid ? syncRef.current : null;
     // Defense-in-depth: never read local data for an encrypted/unknown Google account without a key.
-    if (syncUid && encryptionMarker(syncUid) !== 'off' && !handle?.dataKey()) {
+    if (syncUid && markerFor(syncUid) !== 'off' && !handle?.dataKey()) {
       if (readyRef.current!.done) readyRef.current = deferred();
       return;
     }
@@ -888,7 +1066,7 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
 
     // Started before the app rendered (see preloadLaunchData), with the other tabs' edits it heard
     // about meanwhile: this effect's listener took over from its listener just now.
-    const preloaded = takeLaunchLoad(userId, syncUid);
+    const preloaded = takeLaunchLoad(userId, syncUid, handle?.dataKey()?.keyId);
     if (preloaded?.result) early.unshift(...preloaded.messages);
     (
       preloaded?.result ??
@@ -934,11 +1112,16 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
     };
   }, [userId, syncUid, open, show, reloads, lockedOut, ended, hydratedOnMount]);
 
-  // Fetch the sync code and open Firestore's cache while this device's copy is still loading
-  // (skipped when launch preload already hydrated the UI: startSync connects right after first paint).
+  // Fetch the sync code and open Firestore's cache early ONLY when launch preload already
+  // confirmed this device has no stored key (genuinely locked). Otherwise sync.ts defers
+  // Firebase/Firestore until local medications have loaded and painted.
   useEffect(() => {
-    if (syncUid && !hydratedOnMount) preloadSync();
-  }, [syncUid, hydratedOnMount]);
+    if (syncUid && !hydratedOnMount && preloadConfirmedLocked) {
+      void loadSync()
+        .then((s) => s.preloadSync())
+        .catch(() => {});
+    }
+  }, [syncUid, hydratedOnMount, preloadConfirmedLocked]);
 
   // Signing out or deleting the account (in this tab or another) clears this device: stop saving
   // and syncing first, and let a load already under way finish, so nothing is written back
@@ -949,6 +1132,7 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       userId,
       async (elsewhere) => {
         endedRef.current = true;
+        pendingSyncPushesRef.current = [];
         // Sync stops first: a snapshot it's in the middle of mustn't queue, keep or upload anything
         // while the saves below finish. (Edits being saved still reach the upload queue, see push.)
         syncRef.current?.stop();
@@ -958,7 +1142,7 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
           // Nothing of it stays in memory here (this tab's own sign-out keeps it on screen till done).
           loadedRef.current = false;
           show(EMPTY_DATA);
-          if (syncUid) await releaseSyncClient();
+          if (syncUid && syncMod) await syncMod.releaseSyncClient().catch(() => {});
         }
       },
       { mark: sessionMark },

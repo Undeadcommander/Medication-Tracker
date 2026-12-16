@@ -93,6 +93,49 @@
           bootSession && bootSession.provider === 'google' && typeof bootSession.name === 'string' ? bootSession.name.split(' ')[0] : '';
         document.getElementById('boot-greeting').textContent = bootFirst ? bootPart + ', ' + bootFirst : bootPart;
         document.getElementById('boot-date').textContent = bootNow.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+        // Warm IndexedDB connections in parallel with JS parse/compile (opens handles only; reads
+        // ZERO user data or keys) so cold mobile/low-end launches overlap StorageService init with V8.
+        if (bootSession && typeof indexedDB !== 'undefined') {
+          var openWarm = function (name, ver, stores) {
+            var state = { closed: false, promise: null };
+            state.promise = new Promise(function (res, rej) {
+              var req = indexedDB.open(name, ver);
+              req.onupgradeneeded = function () {
+                var db = req.result;
+                for (var i = 0; i < stores.length; i++) {
+                  if (!db.objectStoreNames.contains(stores[i])) db.createObjectStore(stores[i]);
+                }
+                if (name === 'medtracker-data' && db.objectStoreNames.contains('logs')) db.deleteObjectStore('logs');
+              };
+              req.onsuccess = function () {
+                var db = req.result;
+                db.onversionchange = function () {
+                  state.closed = true;
+                  db.close();
+                };
+                db.onclose = function () {
+                  state.closed = true;
+                };
+                res(db);
+              };
+              req.onerror = function () {
+                state.closed = true;
+                rej(req.error || new Error('IndexedDB open failed'));
+              };
+            });
+            state.promise.catch(function () {
+              state.closed = true;
+            });
+            return state;
+          };
+          var warm = {
+            data: openWarm('medtracker-data', 3, ['meds', 'medLogs', 'decrypted', 'sealed']),
+          };
+          if (bootSession.provider === 'google') {
+            warm.keys = openWarm('medtracker-keys', 1, ['keys']);
+          }
+          window.__doselyWarm = warm;
+        }
       } catch (e) {}
     </script>
     <script type="module" src="/src/main.tsx"></script>

@@ -523,4 +523,289 @@ describe('launch preload & zero-flash hydration', () => {
     expect(wasPreloadedAtLaunch(userId)).toBe(false);
     expect(vi.mocked(localDb.loadAccount)).toHaveBeenCalledTimes(1);
   });
+
+  it('defers Firebase and reuses preloadKey when an encrypted Google preload is still pending at mount', async () => {
+    const uid = 'u-enc-pending-key';
+    const userId = `firebase:${uid}`;
+    const stored: StoredKey = { key: fakeCryptoKey(), keyId: 'k1' };
+    localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
+    state.storedKeys.set(uid, stored);
+    state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
+
+    const keyStore = await import('./keyStore');
+    const localDb = await import('./localDb');
+    const sync = await import('./sync');
+    let releaseKey!: (k: StoredKey | null) => void;
+    vi.mocked(keyStore.loadDeviceKey).mockImplementationOnce(
+      () => new Promise<StoredKey | null>((r) => (releaseKey = r)),
+    );
+    let releaseLoad!: (d: AppData) => void;
+    vi.mocked(localDb.loadAccount).mockImplementationOnce(
+      () => new Promise<AppData>((r) => (releaseLoad = r)),
+    );
+    // Mock startSync to await opts.preloadKey just like real sync.ts does.
+    vi.mocked(sync.startSync).mockImplementationOnce((opts) => {
+      state.startSyncCalls.push(opts as unknown as Record<string, unknown>);
+      let activeKey: StoredKey | null = null;
+      void opts.preloadKey?.then((k) => {
+        if (!k) return;
+        activeKey = k;
+        opts.onStatus({ state: 'connecting', lock: 'unlocked', cloudLoaded: false });
+      });
+      return {
+        push: vi.fn(),
+        stop: vi.fn(),
+        retry: vi.fn(),
+        lockedElsewhere: vi.fn(),
+        prepareSetup: vi.fn(),
+        unlock: vi.fn(),
+        changePassphrase: vi.fn(),
+        getRecoveryKey: vi.fn(),
+        prepareNewRecoveryKey: vi.fn(),
+        prepareReset: vi.fn(),
+        forgetKey: vi.fn(),
+        deleteCloudData: vi.fn(),
+        dataKey: () => (activeKey ? { key: activeKey.key, keyId: activeKey.keyId, stored: true } : null),
+        deletedInCloud: () => false,
+        flushAll: vi.fn(async () => ({ ok: true as const })),
+      };
+    });
+
+    const { preloadLaunchData, useAppData } = await import('./store');
+    const pending = preloadLaunchData(userId, uid);
+
+    let latest: { loaded: boolean; medCount: number; medName?: string } | null = null;
+    function Probe() {
+      const hook = useAppData(userId, uid);
+      latest = {
+        loaded: hook.loaded,
+        medCount: hook.data.medications.length,
+        medName: hook.data.medications[0]?.name,
+      };
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<Probe />);
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    // While key is still pending: eager preloadSync() must NOT run, and startSync gets deferConnect='when-open' + preloadKey.
+    expect(state.preloadSyncCount).toBe(0);
+    expect(state.startSyncCalls[0]?.deferConnect).toBe('when-open');
+    expect(state.startSyncCalls[0]?.preloadKey).toBeDefined();
+
+    // Release the key read: both preloadLaunchData and startSync see the key, and useAppData adopts
+    // preload's in-flight loadForUser instead of starting a duplicate loadAccount.
+    await act(async () => {
+      releaseKey(stored);
+      await new Promise((r) => setTimeout(r, 15));
+      releaseLoad({ version: 1, medications: [sampleMed], doseLogs: [] });
+      await pending;
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    expect(latest).toEqual({ loaded: true, medCount: 1, medName: 'Lisinopril' });
+    expect(vi.mocked(localDb.loadAccount)).toHaveBeenCalledTimes(1);
+  });
+
+  it('locks a hydrated tab if another tab broadcasts a key lock after mount while sync.ts is still importing (H1)', async () => {
+    const uid = 'u-lock-during-import';
+    const userId = `firebase:${uid}`;
+    const stored: StoredKey = { key: fakeCryptoKey(), keyId: 'k1' };
+    localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
+    state.storedKeys.set(uid, stored);
+    state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
+
+    // Hold the dynamic import of ./sync so we can broadcast a key lock after takeLaunchLoad()
+    // closed the preload channel and before startSync() attaches its own channel listener.
+    let releaseSyncImport!: () => void;
+    const syncImportGate = new Promise<void>((r) => (releaseSyncImport = r));
+    vi.doMock('./sync', async () => {
+      await syncImportGate;
+      return {
+        encryptionMarker: vi.fn((u: string) => {
+          const v = localStorage.getItem(`medtracker.e2ee.${u}`);
+          return v === '1' ? 'on' : v === '0' ? 'off' : null;
+        }),
+        localCopySettled: vi.fn(async () => {}),
+        discardIfSynced: vi.fn(async () => false),
+        releaseSyncClient: vi.fn(async () => {}),
+        preloadSync: vi.fn(),
+        startSync: vi.fn((opts: Record<string, unknown>) => {
+          state.startSyncCalls.push(opts);
+          const init = opts.initialKey as StoredKey | null | undefined;
+          let key = init ?? null;
+          if (!init) {
+            queueMicrotask(() =>
+              (opts.onStatus as (s: unknown) => void)({ state: 'locked', lock: 'locked', cloudLoaded: false }),
+            );
+          }
+          return {
+            push: vi.fn(),
+            stop: vi.fn(),
+            retry: vi.fn(),
+            lockedElsewhere: vi.fn(() => {
+              key = null;
+            }),
+            prepareSetup: vi.fn(),
+            unlock: vi.fn(),
+            changePassphrase: vi.fn(),
+            getRecoveryKey: vi.fn(),
+            prepareNewRecoveryKey: vi.fn(),
+            prepareReset: vi.fn(),
+            forgetKey: vi.fn(),
+            deleteCloudData: vi.fn(),
+            dataKey: () => (key ? { key: key.key, keyId: key.keyId, stored: true } : null),
+            deletedInCloud: () => false,
+            flushAll: vi.fn(async () => ({ ok: true as const })),
+          };
+        }),
+      };
+    });
+
+    const { preloadLaunchData, useAppData } = await import('./store');
+    await preloadLaunchData(userId, uid);
+
+    let latest: { loaded: boolean; access: string; medCount: number } | null = null;
+    function Probe() {
+      const hook = useAppData(userId, uid);
+      latest = { loaded: hook.loaded, access: hook.access, medCount: hook.data.medications.length };
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<Probe />);
+    });
+    // Render #1 hydrated while sync.ts is still importing.
+    expect(latest).toEqual({ loaded: true, access: 'open', medCount: 1 });
+    expect(state.startSyncCalls).toHaveLength(0);
+
+    // Another tab forgets the key and broadcasts before sync.ts finishes importing.
+    state.storedKeys.delete(uid);
+    const otherTab = new BroadcastChannel('medtracker-keys');
+    await act(async () => {
+      otherTab.postMessage({ uid, forgot: 'k1' });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    otherTab.close();
+
+    // Plaintext is dropped immediately (bridge channel caught the lock before sync.ts resolved).
+    expect(latest).toEqual({ loaded: false, access: 'checking', medCount: 0 });
+
+    // Now sync.ts finishes importing: startSync must NOT receive initialKey and tab ends up locked.
+    await act(async () => {
+      releaseSyncImport();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(state.startSyncCalls).toHaveLength(1);
+    expect(state.startSyncCalls[0]?.initialKey).toBeUndefined();
+    expect(latest).toEqual({ loaded: false, access: 'locked', medCount: 0 });
+  });
+
+  it('queues edits committed on a hydrated launch before sync.ts finishes importing', async () => {
+    const uid = 'u-early-edit';
+    const userId = `firebase:${uid}`;
+    const stored: StoredKey = { key: fakeCryptoKey(), keyId: 'k1' };
+    localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
+    state.storedKeys.set(uid, stored);
+    state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
+
+    let releaseSyncImport!: () => void;
+    const syncImportGate = new Promise<void>((r) => (releaseSyncImport = r));
+    const pushSpy = vi.fn();
+    vi.doMock('./sync', async () => {
+      await syncImportGate;
+      return {
+        encryptionMarker: vi.fn((u: string) => {
+          const v = localStorage.getItem(`medtracker.e2ee.${u}`);
+          return v === '1' ? 'on' : v === '0' ? 'off' : null;
+        }),
+        localCopySettled: vi.fn(async () => {}),
+        discardIfSynced: vi.fn(async () => false),
+        releaseSyncClient: vi.fn(async () => {}),
+        preloadSync: vi.fn(),
+        startSync: vi.fn((opts: Record<string, unknown>) => {
+          state.startSyncCalls.push(opts);
+          return {
+            push: pushSpy,
+            stop: vi.fn(),
+            retry: vi.fn(),
+            lockedElsewhere: vi.fn(),
+            prepareSetup: vi.fn(),
+            unlock: vi.fn(),
+            changePassphrase: vi.fn(),
+            getRecoveryKey: vi.fn(),
+            prepareNewRecoveryKey: vi.fn(),
+            prepareReset: vi.fn(),
+            forgetKey: vi.fn(),
+            deleteCloudData: vi.fn(),
+            dataKey: () => ({ key: stored.key, keyId: stored.keyId, stored: true }),
+            deletedInCloud: () => false,
+            flushAll: vi.fn(async () => ({ ok: true as const })),
+          };
+        }),
+      };
+    });
+
+    const { preloadLaunchData, useAppData } = await import('./store');
+    await preloadLaunchData(userId, uid);
+
+    let logDoseFn!: (medId: string, scheduledFor: string, status: 'taken' | 'skipped') => void;
+    function Probe() {
+      const hook = useAppData(userId, uid);
+      logDoseFn = hook.logDose;
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<Probe />);
+    });
+    // User taps "Take" immediately while sync.ts is still importing.
+    await act(async () => {
+      logDoseFn(sampleMed.id, '2026-06-10T08:00:00.000Z', 'taken');
+    });
+    expect(pushSpy).not.toHaveBeenCalled();
+
+    // Once sync.ts finishes importing, the early edit is handed straight to handle.push().
+    await act(async () => {
+      releaseSyncImport();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+    const [prevArg, nextArg] = pushSpy.mock.calls[0] as [AppData, AppData];
+    expect(prevArg.doseLogs).toHaveLength(0);
+    expect(nextArg.doseLogs).toHaveLength(1);
+  });
+
+  it('surfaces a connection error instead of hanging if sync.ts fails to import', async () => {
+    const uid = 'u-sync-import-fail';
+    const userId = `firebase:${uid}`;
+    localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
+
+    vi.doMock('./sync', async () => {
+      throw new Error('offline chunk load failure');
+    });
+
+    const { useAppData } = await import('./store');
+    let latest: { state?: string; problem?: string; lock?: string } | null = null;
+    function Probe() {
+      const hook = useAppData(userId, uid);
+      latest = hook.syncStatus
+        ? { state: hook.syncStatus.state, problem: hook.syncStatus.problem, lock: hook.syncStatus.lock }
+        : null;
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<Probe />);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(latest).toEqual({ state: 'error', problem: 'connection', lock: 'checking' });
+  });
 });

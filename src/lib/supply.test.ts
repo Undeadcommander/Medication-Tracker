@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { makeSchedule } from '../../shared/schedule';
 import type { DoseLog, Medication } from '../../shared/types';
-import { mergeMed, stampEdit, supplyOnHand } from './supply';
+import { logsByMed, mergeMed, stampEdit, supplyOnHand } from './supply';
 
 const med = (over: Partial<Medication> = {}): Medication => ({
   id: 'a',
@@ -77,5 +77,19 @@ describe('mergeMed', () => {
     const a = stampEdit(base, { ...base, notes: 'n' }, '2026-04-01T00:00:00.000Z');
     expect(a.fieldTimes?.notes).toBe('2026-04-01T00:00:00.000Z');
     expect(a.fieldTimes?.name).toBe('2026-01-01T00:00:00.000Z');
+  });
+});
+
+describe('logsByMed incremental cache', () => {
+  it('keeps reusing unchanged medication arrays after an empty-array lookup (M1)', () => {
+    const l1: DoseLog = { id: 'l1', medId: 'm1', scheduledFor: '2026-03-01T08:00:00.000Z', status: 'taken', loggedAt: '2026-03-01T08:01:00.000Z' };
+    const l2: DoseLog = { id: 'l2', medId: 'm2', scheduledFor: '2026-03-01T08:00:00.000Z', status: 'taken', loggedAt: '2026-03-01T08:01:00.000Z' };
+    const l3: DoseLog = { id: 'l3', medId: 'm2', scheduledFor: '2026-03-02T08:00:00.000Z', status: 'taken', loggedAt: '2026-03-02T08:01:00.000Z' };
+    const first = logsByMed([l1, l2]);
+    // Simulates a medication tile with 0 logs calling dosesForDay([med], []).
+    expect(logsByMed([]).size).toBe(0);
+    const second = logsByMed([l1, l2, l3]);
+    expect(second.get('m1')).toBe(first.get('m1'));
+    expect(second.get('m2')).toEqual([l2, l3]);
   });
 });

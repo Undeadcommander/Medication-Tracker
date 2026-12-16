@@ -4,6 +4,7 @@
 // even by the app's own code.
 
 const DB_NAME = 'medtracker-keys';
+const DB_VERSION = 1;
 const STORE = 'keys';
 
 export interface StoredKey {
@@ -12,16 +13,47 @@ export interface StoredKey {
   keyId: string;
 }
 
+interface WarmDbHandle {
+  closed: boolean;
+  promise: Promise<IDBDatabase>;
+}
+
+function takeWarmKeysDb(): WarmDbHandle | null {
+  if (typeof window === 'undefined') return null;
+  const w = (window as unknown as { __doselyWarm?: { keys?: WarmDbHandle } }).__doselyWarm;
+  if (!w?.keys) return null;
+  const handle = w.keys;
+  delete w.keys;
+  return handle.closed ? null : handle;
+}
+
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
-  const p = new Promise<IDBDatabase>((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB is not available'));
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-    req.onsuccess = () => {
-      const db = req.result;
+  const warm = takeWarmKeysDb();
+  const p = (warm
+    ? warm.promise.then((db) => {
+        if (warm.closed || db.version !== DB_VERSION) {
+          try {
+            db.close();
+          } catch {
+            /* already closed */
+          }
+          throw new Error('Warm IndexedDB mismatch');
+        }
+        return db;
+      })
+    : new Promise<IDBDatabase>((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB is not available'));
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
+        req.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
+      })
+  )
+    .then((db) => {
       const clear = () => {
         if (dbPromise === p) dbPromise = null;
       };
@@ -30,14 +62,13 @@ function openDb(): Promise<IDBDatabase> {
         clear();
       };
       db.onclose = clear;
-      resolve(db);
-    };
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
-    req.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
-  }).catch((e) => {
-    if (dbPromise === p) dbPromise = null;
-    throw e;
-  });
+      return db;
+    })
+    .catch((e) => {
+      if (dbPromise === p) dbPromise = null;
+      if (warm) return openDb();
+      throw e;
+    });
   dbPromise = p;
   return p;
 }

@@ -43,7 +43,8 @@ function classify(at: Date, log: DoseLog | undefined, now: Date): Dose['status']
   return 'upcoming';
 }
 
-const byName = new Intl.Collator(undefined, { sensitivity: 'base' });
+let byName: Intl.Collator | null = null;
+const nameCollator = () => (byName ??= new Intl.Collator(undefined, { sensitivity: 'base' }));
 
 export function dosesForDay(meds: Medication[], logs: DoseLog[], day: Date, now = new Date()): Dose[] {
   const out: Dose[] = [];
@@ -54,7 +55,9 @@ export function dosesForDay(meds: Medication[], logs: DoseLog[], day: Date, now 
       out.push({ med, at, key, status: classify(at, idx.get(key), now) });
     }
   }
-  return out.sort((a, b) => a.at.getTime() - b.at.getTime() || byName.compare(a.med.name, b.med.name));
+  return out.length > 1
+    ? out.sort((a, b) => a.at.getTime() - b.at.getTime() || nameCollator().compare(a.med.name, b.med.name))
+    : out;
 }
 
 export function dosesInRange(med: Medication, logs: DoseLog[], from: Date, to: Date, now = new Date()): Dose[] {
@@ -66,8 +69,8 @@ export function dosesInRange(med: Medication, logs: DoseLog[], from: Date, to: D
 }
 
 /** The next dose still needing action: an unlogged due dose today, else the next upcoming one. */
-export function nextDoseFor(med: Medication, logs: DoseLog[], now = new Date()): Dose | null {
-  const today = dosesForDay([med], logs, now, now);
+export function nextDoseFor(med: Medication, logs: DoseLog[], now = new Date(), todayDoses?: Dose[]): Dose | null {
+  const today = todayDoses ?? dosesForDay([med], logs, now, now);
   const pending = today.find((d) => d.status === 'due');
   if (pending) return pending;
   // Skip future doses that were already taken or skipped early.
@@ -116,23 +119,23 @@ export function adherence(med: Medication, logs: DoseLog[], days = 30, now = new
   return { taken, total: past.length, pct: past.length ? Math.round((taken / past.length) * 100) : null };
 }
 
-const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
-const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+let rtf: Intl.RelativeTimeFormat | null = null;
+let timeFmt: Intl.DateTimeFormat | null = null;
+let dayFmt: Intl.DateTimeFormat | null = null;
 
 export function formatClock(d: Date): string {
-  return timeFmt.format(d);
+  return (timeFmt ??= new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })).format(d);
 }
 
 export function formatDay(d: Date): string {
-  return dayFmt.format(d);
+  return (dayFmt ??= new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' })).format(d);
 }
 
 /** "in 2 hours", "tomorrow at 9:00 AM", "Mon, Mar 3 at 9:00 AM". */
 export function formatWhen(d: Date, now = new Date()): string {
   const diffMin = Math.round((d.getTime() - now.getTime()) / 60_000);
   if (Math.abs(diffMin) < 1) return 'now';
-  if (Math.abs(diffMin) < 60) return rtf.format(diffMin, 'minute');
+  if (Math.abs(diffMin) < 60) return (rtf ??= new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })).format(diffMin, 'minute');
   const sameDay = d.toDateString() === now.toDateString();
   if (sameDay) return `today at ${formatClock(d)}`;
   const tomorrow = new Date(now);

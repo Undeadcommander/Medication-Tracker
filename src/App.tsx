@@ -8,33 +8,14 @@ import {
   MedForm,
   NotificationSettings,
   preloadDialogs,
+  SignInScreen,
   SignOutDialog,
   SyncEncryptionDialog,
 } from './components/lazyDialogs';
 import { MedGrid } from './components/MedTile';
-import { SignInScreen } from './components/SignInScreen';
 import { TodayPanel } from './components/TodayPanel';
-import {
-  finishDeletionBeforeReuse,
-  finishInterruptedDeletions,
-  lockAfterSignedOutElsewhere,
-  needsCleanupBeforeReuse,
-  releaseGuestSync,
-  stopAccountReminders,
-  wipeAfterAccountDeleted,
-} from './lib/account';
 import { clearSession, completeRedirectSignIn, lastSignInAttempt, loadSession, saveSession, signOut, watchAuth, type User } from './lib/auth';
-import {
-  claimPendingTakes,
-  getPushState,
-  onPendingTakesChange,
-  onServiceWorkerMessage,
-  pendingTakeCount,
-  queuePendingTake,
-  registerServiceWorker,
-  stopLocalReminders,
-  syncReminders,
-} from './lib/push';
+import { encryptionMarker } from './lib/encryptionMarker';
 import {
   accountDeletedSince,
   checkDeletedElsewhere,
@@ -46,11 +27,65 @@ import {
   onSignOutElsewhere,
   pendingWipes,
   resumeAccount,
+  unfinishedDeletions,
   whenSignOutEnds,
 } from './lib/session';
-import { discardLaunchLoad, useAppData, wasPreloadedAtLaunch } from './lib/store';
-import { encryptionMarker } from './lib/sync';
-import { mergeAppData } from './lib/mergeData';
+import { discardLaunchLoad, useAppData } from './lib/store';
+
+// Heavy non-render modules (push notifications & account cleanup/wipes) are loaded on demand so
+// initial paint and low-end cold starts don't parse them before medications appear.
+const loadPush = () => import('./lib/push');
+const loadAccount = () => import('./lib/account');
+
+function hasInterruptedCleanup(): boolean {
+  try {
+    if (localStorage.getItem('medtracker.syncCacheStale') === '1') return true;
+  } catch {
+    /* ignore */
+  }
+  return unfinishedDeletions({ evenIfSigningOut: true }).length > 0 || pendingWipes().length > 0;
+}
+
+function hasPendingTakesStored(): boolean {
+  try {
+    const raw = localStorage.getItem('medtracker.pendingTakes');
+    return Boolean(raw && raw !== '[]');
+  } catch {
+    return false;
+  }
+}
+
+/** Run `fn` right after the next animation frame (or 100 ms in hidden tabs where rAF is paused). */
+function scheduleAfterPaint(fn: () => void): () => void {
+  let raf: number | null = null;
+  let fallback: ReturnType<typeof setTimeout> | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let fired = false;
+  const fire = () => {
+    if (fired) return;
+    fired = true;
+    if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+    if (fallback !== null) clearTimeout(fallback);
+    raf = null;
+    fallback = null;
+    timer = setTimeout(() => {
+      timer = null;
+      fn();
+    }, 0);
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    raf = requestAnimationFrame(fire);
+    fallback = setTimeout(fire, 100);
+  } else {
+    fire();
+  }
+  return () => {
+    fired = true;
+    if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+    if (fallback !== null) clearTimeout(fallback);
+    if (timer !== null) clearTimeout(timer);
+  };
+}
 
 type Dialog =
   | { kind: 'add' }
@@ -76,7 +111,9 @@ function useNow(): Date {
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
       const t = new Date();
-      setNow(t);
+      // Skip updating state if we resumed within the same minute so iOS foregrounding doesn't
+      // force a full TodayPanel recomputation and re-render for nothing.
+      setNow((prev) => (Math.floor(prev.getTime() / 60_000) === Math.floor(t.getTime() / 60_000) ? prev : t));
       // A few ms past the minute, so a timer that fires early doesn't land just before it.
       timer = setTimeout(tick, 60_000 - (t.getTime() % 60_000) + 5);
     };
@@ -86,10 +123,17 @@ function useNow(): Date {
       clearTimeout(timer);
       tick();
     };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (!e.persisted) return;
+      clearTimeout(timer);
+      tick();
+    };
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('pageshow', onPageShow);
     };
   }, []);
   return now;
@@ -177,7 +221,7 @@ export default function App() {
     stopWaiting.current?.();
     stopWaiting.current = whenSignOutEnds(userId, () => {
       // (A deletion whose tab closed part-way leaves the rest to be removed here.)
-      void finishInterruptedDeletions();
+      if (hasInterruptedCleanup()) void loadAccount().then((m) => m.finishInterruptedDeletions()).catch(() => {});
       // (May be called back straight away, before this tab has stopped showing the account: only
       // another account shown here since means it's moved on.)
       if (leftFor.current !== userId || (userRef.current && userRef.current.id !== userId)) return;
@@ -200,7 +244,7 @@ export default function App() {
         // (Not while this tab is the one signing it out.)
         if (userRef.current?.id !== userId || isLeavingHere(userId)) return;
         leaveFor(userId);
-        stopLocalReminders(); // they name its medications
+        void loadPush().then((m) => m.stopLocalReminders()).catch(() => {}); // they name its medications
         setNotice(reason === 'deleting' ? 'This account is being deleted in another tab.' : 'You signed out in another tab.');
         setShown(null);
       }),
@@ -215,7 +259,7 @@ export default function App() {
       const s = shownRef.current;
       if (!s || isLeavingHere(s.user.id) || !accountDeletedSince(s.user.id, s.mark)) return false;
       leftFor.current = null; // (it isn't coming back)
-      stopLocalReminders();
+      void loadPush().then((m) => m.stopLocalReminders()).catch(() => {});
       setNotice(DELETED_NOTICE);
       setShown(null);
       return true;
@@ -238,7 +282,8 @@ export default function App() {
     const saved = loadSession();
     if (!shownRef.current && saved && isSigningOut(saved.id)) leaveFor(saved.id);
     // A deletion whose tab closed before this device's copy was removed: remove the rest.
-    void finishInterruptedDeletions();
+    // Skip importing account.ts on normal launches when no deletion/wipe/stale-cache flags exist.
+    if (hasInterruptedCleanup()) void loadAccount().then((m) => m.finishInterruptedDeletions()).catch(() => {});
     return () => {
       off();
       stopWaiting.current?.();
@@ -271,8 +316,9 @@ export default function App() {
     // left of it here goes first, so its old data doesn't come back. That may wait for a deletion
     // still under way in another tab: meanwhile the sign-in screen says so, and another choice (or
     // giving up) replaces this one.
-    if (needsCleanupBeforeReuse(u.id)) {
+    if (isAccountDeleted(u.id) || pendingWipes().includes(u.id)) {
       wait(u);
+      const { finishDeletionBeforeReuse } = await loadAccount();
       const done = await finishDeletionBeforeReuse(u.id);
       if (seq !== signInSeq.current) return;
       wait(null);
@@ -296,26 +342,88 @@ export default function App() {
     wait(null);
   }, []);
 
+  /** Signalled by Tracker once local medications painted (or lock state confirmed) so deferred work can start. */
+  const settledTriggersRef = useRef<Set<() => void>>(new Set());
+  const localBootSettledRef = useRef(false);
+  const onLocalSettled = useCallback(() => {
+    localBootSettledRef.current = true;
+    for (const fn of settledTriggersRef.current) fn();
+    settledTriggersRef.current.clear();
+  }, []);
+
   // Service worker + "Mark as taken" from notifications. Takes are queued here, at the top, so they
   // aren't lost on the sign-in screen or while data is still loading; the Tracker applies them.
+  // Deferred until medications have painted (or sign-in screen is shown) unless ?take= is in the URL.
   useEffect(() => {
-    registerServiceWorker();
-    const off = onServiceWorkerMessage((msg) => void queuePendingTake(msg.medId, msg.scheduledFor));
+    let cancelled = false;
+    let off: (() => void) | null = null;
+    let cancelPaint: (() => void) | null = null;
     const params = new URLSearchParams(location.search);
     const take = params.get('take');
     const at = params.get('at');
+    // Catch any SW "dose-taken" or "snooze-local" message arriving before push.ts loads so notification taps are never dropped.
+    const swContainer = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+    const onEarlySwMsg = (event: MessageEvent) => {
+      const msg = event.data as { type?: string; medId?: string; scheduledFor?: string } | null;
+      if (msg?.type === 'dose-taken' && typeof msg.medId === 'string' && typeof msg.scheduledFor === 'string') {
+        const { medId, scheduledFor } = msg;
+        void loadPush().then((push) => push.queuePendingTake(medId, scheduledFor)).catch(() => {});
+      } else if (msg?.type === 'snooze-local') {
+        void loadPush().then((push) => push.handleLocalSnooze(msg)).catch(() => {});
+      }
+    };
+    swContainer?.addEventListener?.('message', onEarlySwMsg);
+    const detachEarly = () => swContainer?.removeEventListener?.('message', onEarlySwMsg);
+    const init = () => {
+      void loadPush()
+        .then((push) => {
+          if (cancelled) return;
+          detachEarly();
+          push.registerServiceWorker();
+          off = push.onServiceWorkerMessage((msg) => void push.queuePendingTake(msg.medId, msg.scheduledFor));
+          if (take && at) {
+            void push.queuePendingTake(take, at);
+            history.replaceState(null, '', location.pathname);
+          }
+        })
+        .catch(() => {});
+    };
     if (take && at) {
-      void queuePendingTake(take, at);
-      history.replaceState(null, '', location.pathname);
+      init();
+      return () => {
+        cancelled = true;
+        detachEarly();
+        off?.();
+      };
     }
-    return off;
+    const trigger = () => {
+      clearTimeout(safety);
+      if (!cancelPaint && !cancelled) cancelPaint = scheduleAfterPaint(init);
+    };
+    const safety = setTimeout(trigger, 3000);
+    if (!shownRef.current || localBootSettledRef.current) {
+      trigger();
+    } else {
+      settledTriggersRef.current.add(trigger);
+    }
+    return () => {
+      cancelled = true;
+      settledTriggersRef.current.delete(trigger);
+      clearTimeout(safety);
+      cancelPaint?.();
+      detachEarly();
+      off?.();
+    };
   }, []);
 
   // Firebase is the source of truth for Google sessions: it picks up redirect sign-ins,
   // refreshes the profile (name/photo), and ends the session if it was revoked or signed out elsewhere.
   useEffect(() => {
     let stopWatching: (() => void) | null = null;
+    let started = false;
     const start = () => {
+      if (started) return;
+      started = true;
       // Not if the user has chosen something else on the sign-in screen meanwhile.
       const seq = signInSeq.current;
       completeRedirectSignIn()
@@ -323,7 +431,7 @@ export default function App() {
           if (!u || seq !== signInSeq.current || shownRef.current?.user.provider === 'guest') return;
           // Signed in on purpose, like the pop-up (see handleSignIn): even to an account deleted here
           // before, waiting if it's still being deleted in another tab. (Others are taken up below.)
-          if (needsCleanupBeforeReuse(u.id)) void handleSignIn(u);
+          if (isAccountDeleted(u.id) || pendingWipes().includes(u.id)) void handleSignIn(u);
         })
         .catch((e: Error) => {
           if (seq === signInSeq.current) setAuthError({ message: e.message });
@@ -334,7 +442,7 @@ export default function App() {
         if (!fbUser && current?.provider === 'google' && !isSigningOut(current.id)) {
           // Deleted in another tab (this one wasn't told): nothing to lock, it's gone.
           if (isAccountDeleted(current.id)) checkDeletedElsewhere();
-          else void lockAfterSignedOutElsewhere(current);
+          else void loadAccount().then((m) => m.lockAfterSignedOutElsewhere(current)).catch(() => {});
         }
         if (fbUser && current?.provider !== 'guest') {
           if (isSigningOut(fbUser.id)) {
@@ -343,7 +451,7 @@ export default function App() {
           } else if (current?.id === fbUser.id && isAccountDeleted(fbUser.id)) {
             // Deleted in another tab, and this one hadn't heard: it's signed out below, and says why.
             leftFor.current = null;
-            stopLocalReminders();
+            void loadPush().then((m) => m.stopLocalReminders()).catch(() => {});
             setNotice(DELETED_NOTICE);
           }
         }
@@ -375,8 +483,9 @@ export default function App() {
       });
     };
     // A guest's app doesn't need Firebase to open, so its code (a large download and start-up) waits
-    // until the app is up instead of competing with loading it. Returning signed-in sessions that
-    // already hydrated locally let the first frame paint before loading Firebase Auth.
+    // until the app is up instead of competing with loading it. Returning Google sessions wait until
+    // local medications paint (or lock state is confirmed) before importing Firebase Auth & opening
+    // its IndexedDBs, unless returning from an active OAuth redirect sign-in.
     const initialUser = shownRef.current?.user;
     if (initialUser?.provider === 'guest') {
       const t = setTimeout(start, GUEST_FIREBASE_DELAY_MS);
@@ -385,35 +494,19 @@ export default function App() {
         stopWatching?.();
       };
     }
-    if (initialUser?.provider === 'google' && wasPreloadedAtLaunch(initialUser.id) && lastSignInAttempt()?.result !== 'started') {
-      let raf: number | null = null;
-      let fallback: ReturnType<typeof setTimeout> | null = null;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      let fired = false;
-      const fire = () => {
-        if (fired) return;
-        fired = true;
-        if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
-        if (fallback !== null) clearTimeout(fallback);
-        raf = null;
-        fallback = null;
-        timer = setTimeout(() => {
-          timer = null;
-          start();
-        }, 0);
+    if (initialUser?.provider === 'google' && lastSignInAttempt()?.result !== 'started') {
+      let cancelPaint: (() => void) | null = null;
+      const trigger = () => {
+        clearTimeout(safety);
+        if (!cancelPaint && !started) cancelPaint = scheduleAfterPaint(start);
       };
-      // Wait for first paint, or 100 ms if the tab is hidden (rAF is paused in background tabs).
-      if (typeof requestAnimationFrame === 'function') {
-        raf = requestAnimationFrame(fire);
-        fallback = setTimeout(fire, 100);
-      } else {
-        fire();
-      }
+      const safety = setTimeout(trigger, 3000);
+      if (localBootSettledRef.current) trigger();
+      else settledTriggersRef.current.add(trigger);
       return () => {
-        fired = true;
-        if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
-        if (fallback !== null) clearTimeout(fallback);
-        if (timer !== null) clearTimeout(timer);
+        settledTriggersRef.current.delete(trigger);
+        clearTimeout(safety);
+        cancelPaint?.();
         stopWatching?.();
       };
     }
@@ -446,12 +539,13 @@ export default function App() {
       key={user.id}
       user={user}
       mark={shown.mark}
+      onLocalSettled={onLocalSettled}
       onSignOutLocal={async () => {
         // A guest's data stays on this device (it becomes the account's if that has none yet).
         // Nothing of a Google account's sync state is touched (see releaseGuestSync).
         try {
           await signOut(user);
-          await releaseGuestSync();
+          await (await loadAccount()).releaseGuestSync();
         } finally {
           setShown(null);
         }
@@ -469,12 +563,15 @@ export default function App() {
 function Tracker({
   user,
   mark,
+  onLocalSettled,
   onSignOutLocal,
   onEnded,
 }: {
   user: User;
   /** The account's deletion mark when this tab took it up (its session ends if that changes). */
   mark: string | null;
+  /** Called once local medications loaded or lock state was confirmed, releasing deferred Firebase Auth. */
+  onLocalSettled: () => void;
   /** Not synced (a guest choosing "Sign in with Google"): back to the sign-in screen, keeping the data. */
   onSignOutLocal: () => void;
   /** Signed out, or the account (or a guest's data) was deleted, here or on another device. */
@@ -503,13 +600,15 @@ function Tracker({
     syncUid,
     // Deleted on another device: remove this device's copy too.
     () => {
-      void wipeAfterAccountDeleted(user).then(
-        (r) => onEnded(r.problem ?? 'This account was deleted, so its data was removed from this device too.'),
-        () =>
-          onEnded(
-            "This account was deleted. Some of its data couldn't be removed from this device yet. Dosely removes the rest the next time it starts.",
-          ),
-      );
+      void loadAccount()
+        .then((m) => m.wipeAfterAccountDeleted(user))
+        .then(
+          (r) => onEnded(r.problem ?? 'This account was deleted, so its data was removed from this device too.'),
+          () =>
+            onEnded(
+              "This account was deleted. Some of its data couldn't be removed from this device yet. Dosely removes the rest the next time it starts.",
+            ),
+        );
     },
     mark,
   );
@@ -547,12 +646,23 @@ function Tracker({
   const undoDoseRef = useRef(undoDose);
   undoDoseRef.current = undoDose;
 
+  // Tell App once local startup has settled (medications loaded, device confirmed locked, or local
+  // key check finished without a key) so deferred Firebase Auth can start without starving startup.
+  const localSettled =
+    loaded ||
+    access === 'locked' ||
+    (access === 'checking' && syncStatus !== null && !syncStatus.checkingLocalKey);
+  useEffect(() => {
+    if (localSettled) onLocalSettled();
+  }, [localSettled, onLocalSettled]);
+
   /** Before signing out: record "Mark as taken" taps still waiting, so they're uploaded too. */
   const applyPendingTakes = useCallback(async () => {
+    const push = await loadPush();
     const ids = new Set(getData().medications.map((m) => m.id));
-    const claimed = await claimPendingTakes((t) => ids.has(t.medId));
+    const claimed = await push.claimPendingTakes((t) => ids.has(t.medId));
     for (const t of claimed) logDoseRef.current(t.medId, t.scheduledFor, 'taken');
-    return { applied: claimed.length, waiting: pendingTakeCount() };
+    return { applied: claimed.length, waiting: push.pendingTakeCount() };
   }, [getData]);
 
   // Stable callbacks, so memoised children (tiles, today rows) aren't re-rendered by unrelated state.
@@ -571,14 +681,36 @@ function Tracker({
   // all tabs, so only one tab applies it.
   useEffect(() => {
     if (!loaded) return;
+    let cancelled = false;
+    let off: (() => void) | null = null;
     const ids = new Set(data.medications.map((m) => m.id));
-    const drain = () => {
-      void claimPendingTakes((t) => ids.has(t.medId)).then((claimed) => {
-        for (const t of claimed) logDoseRef.current(t.medId, t.scheduledFor, 'taken');
-      });
+    const init = () => {
+      void loadPush()
+        .then((push) => {
+          if (cancelled) return;
+          const drain = () => {
+            void push.claimPendingTakes((t) => ids.has(t.medId)).then((claimed) => {
+              for (const t of claimed) logDoseRef.current(t.medId, t.scheduledFor, 'taken');
+            });
+          };
+          drain();
+          off = push.onPendingTakesChange(drain);
+        })
+        .catch(() => {});
     };
-    drain();
-    return onPendingTakesChange(drain);
+    if (hasPendingTakesStored()) {
+      init();
+      return () => {
+        cancelled = true;
+        off?.();
+      };
+    }
+    const cancelPaint = scheduleAfterPaint(init);
+    return () => {
+      cancelled = true;
+      cancelPaint();
+      off?.();
+    };
   }, [loaded, data.medications]);
 
   // Keep scheduled reminders in sync with medications and logs.
@@ -586,28 +718,29 @@ function Tracker({
   useEffect(() => {
     if (!loaded) return;
     const t = setTimeout(() => {
-      syncReminders(data.medications, data.doseLogs)
+      void loadPush()
+        .then((push) => push.syncReminders(data.medications, data.doseLogs))
         .then(setLastSync)
         .catch(() => setLastSync(null));
     }, 800);
     return () => clearTimeout(t);
   }, [loaded, data.medications, data.doseLogs, syncTick]);
 
-  // Fetch the dialogs' code once the list (or the locked screen) is on screen and the page is idle, so opening one later
-  // doesn't wait for it (see lazyDialogs).
+  // Fetch the two most common dialogs once the list (or the locked screen) is on screen and the
+  // page is calmly idle, so opening one later doesn't wait (skipped on low-memory devices).
   useEffect(() => {
     if (!loaded && access === 'open') return;
     if (typeof requestIdleCallback === 'function') {
-      const id = requestIdleCallback(preloadDialogs, { timeout: 2000 });
+      const id = requestIdleCallback(preloadDialogs, { timeout: 5000 });
       return () => cancelIdleCallback(id);
     }
-    const t = setTimeout(preloadDialogs, 300);
+    const t = setTimeout(preloadDialogs, 2500);
     return () => clearTimeout(t);
   }, [loaded, access]);
 
   // Signed out or switched account: stop this account's reminders (here and on the push server),
-  // so its doses don't keep prompting notifications.
-  useEffect(() => () => void syncReminders([], []).catch(() => {}), []);
+  // so its doses don't keep prompting notifications (even if leaving within the first 800 ms).
+  useEffect(() => () => void loadPush().then((p) => p.syncReminders([], [])).catch(() => {}), []);
 
   // Encrypted sync was never set up for this account: suggest it once per session. (A locked
   // account shows the unlock screen instead.)
@@ -624,6 +757,7 @@ function Tracker({
   // once it's open again. Still being checked at launch (never opened): nothing was armed here, so
   // only what's on this device is cleared, not the push server's reminders.
   const wasOpen = useRef(false);
+  const checkingLocalKey = access === 'checking' && (!syncStatus || Boolean(syncStatus.checkingLocalKey));
   useEffect(() => {
     if (access === 'open') {
       wasOpen.current = true;
@@ -635,13 +769,27 @@ function Tracker({
     // (The encryption settings too: they'd come back by themselves if another tab unlocks. Forgetting
     // the key from them closes them; if that fails, lockError says so, see below.)
     setDialog((d) => (d?.kind === 'signout' || d?.kind === 'delete' ? d : null));
-    void stopAccountReminders({ localOnly: access === 'checking' && !leaving });
-  }, [access]);
+    const localOnly = access === 'checking' && !leaving;
+    // Wait until the local key check settles before importing account.ts on initial mount so
+    // unlocked launches never pull account.ts, while genuinely checking/locked sessions clear
+    // drug lookups and shown notifications immediately.
+    if (localOnly && checkingLocalKey) return;
+    void loadAccount().then((m) => m.stopAccountReminders({ localOnly })).catch(() => {});
+  }, [access, checkingLocalKey]);
 
   // Nudge to set up notifications when meds want reminders but the device isn't set up.
   useEffect(() => {
     if (!notifMeds) return setNeedsNotifSetup(false);
-    getPushState().then((s) => setNeedsNotifSetup(s === 'default' || s === 'ios-needs-install'));
+    let cancelled = false;
+    void loadPush()
+      .then((p) => p.getPushState())
+      .then((s) => {
+        if (!cancelled) setNeedsNotifSetup(s === 'default' || s === 'ios-needs-install');
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [notifMeds, syncTick]);
 
   const onSave = (med: Medication, supplyShownAs?: number) => {
@@ -650,7 +798,10 @@ function Tracker({
   };
 
   const onImport = (incoming: AppData, mode: 'merge' | 'replace') => {
-    replaceData(mode === 'replace' ? incoming : mergeAppData(data, incoming));
+    if (mode === 'replace') return replaceData(incoming);
+    void import('./lib/mergeData')
+      .then(({ mergeAppData }) => replaceData(mergeAppData(getData(), incoming)))
+      .catch(() => {});
   };
 
   const findMed = (id: string) => data.medications.find((m) => m.id === id);
@@ -788,6 +939,16 @@ function Tracker({
       );
     }
     if (access === 'checking') {
+      // While still reading this device's stored key from IndexedDB, show the same calm "Loading…"
+      // indicator as index.html instead of flashing "Checking cloud sync… You're offline."
+      if (!syncStatus || syncStatus.checkingLocalKey) {
+        return (
+          <p className="sync-note" role="status">
+            <span className="spinner" aria-hidden />
+            Loading…
+          </p>
+        );
+      }
       return (
         <section className="empty card" role="status">
           <span className="spinner" aria-hidden />

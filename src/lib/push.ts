@@ -413,14 +413,21 @@ export async function disablePush(): Promise<void> {
   lastPostSig = '';
   markRegistered(null);
   try {
-    const reg = await activeRegistration();
-    const sub = await reg?.pushManager.getSubscription();
-    await sub?.unsubscribe();
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const existing = await navigator.serviceWorker.getRegistration?.(BASE);
+      const reg = existing ?? (registrationPromise ? await activeRegistration() : null);
+      const sub = await reg?.pushManager?.getSubscription();
+      await sub?.unsubscribe();
+    }
   } catch {
     /* ignore */
   }
+  // Only notify the push server if this device actually has a stored deviceId (avoids minting a
+  // brand-new ID and waiting up to 10 s on sign-out for devices that never set up push).
+  const deviceId = storedDeviceId();
+  if (!deviceId) return;
   try {
-    await fetchJson(api('push/unsubscribe'), { method: 'POST', body: { deviceId: getDeviceId() } });
+    await fetchJson(api('push/unsubscribe'), { method: 'POST', body: { deviceId } });
   } catch {
     /* server may be down; the 404/410 path cleans up later */
   }
@@ -742,27 +749,30 @@ function ensureLocalMaintenance(): void {
 let snoozeTimers: ReturnType<typeof setTimeout>[] = [];
 let snoozeListening = false;
 
+/** Schedule a local snooze handed back by the service worker (also used for early boot messages). */
+export function handleLocalSnooze(data: unknown): void {
+  const d = data as { type?: string; reminder?: PushReminder; minutes?: number } | null;
+  if (d?.type !== 'snooze-local' || !d.reminder || typeof d.reminder.id !== 'string') return;
+  const r = d.reminder;
+  if (typeof r.medId !== 'string' || typeof r.at !== 'number') return;
+  // Only the dose fields matter (the text is rebuilt); ignore anything malformed in `doses`.
+  const doses = (Array.isArray(r.doses) ? r.doses : []).filter(
+    (x): x is PushDose => !!x && typeof x.medId === 'string' && typeof x.at === 'number',
+  );
+  const snoozed = reminderFor(doses.length ? doses.sort(byTime) : [{ medId: r.medId, at: r.at }]);
+  const minutes = Math.min(120, Math.max(1, Number(d.minutes) || 10));
+  const key = `${snoozed.id}#snooze@${Date.now()}`;
+  const timer = setTimeout(() => {
+    snoozeTimers = snoozeTimers.filter((t) => t !== timer);
+    void showLocal(snoozed, key);
+  }, minutes * 60_000);
+  snoozeTimers.push(timer);
+}
+
 function listenForLocalSnooze(): void {
   if (snoozeListening || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
   snoozeListening = true;
-  navigator.serviceWorker.addEventListener('message', (event: MessageEvent) => {
-    const d = event.data as { type?: string; reminder?: PushReminder; minutes?: number } | null;
-    if (d?.type !== 'snooze-local' || !d.reminder || typeof d.reminder.id !== 'string') return;
-    const r = d.reminder;
-    if (typeof r.medId !== 'string' || typeof r.at !== 'number') return;
-    // Only the dose fields matter (the text is rebuilt); ignore anything malformed in `doses`.
-    const doses = (Array.isArray(r.doses) ? r.doses : []).filter(
-      (x): x is PushDose => !!x && typeof x.medId === 'string' && typeof x.at === 'number',
-    );
-    const snoozed = reminderFor(doses.length ? doses.sort(byTime) : [{ medId: r.medId, at: r.at }]);
-    const minutes = Math.min(120, Math.max(1, Number(d.minutes) || 10));
-    const key = `${snoozed.id}#snooze@${Date.now()}`;
-    const timer = setTimeout(() => {
-      snoozeTimers = snoozeTimers.filter((t) => t !== timer);
-      void showLocal(snoozed, key);
-    }, minutes * 60_000);
-    snoozeTimers.push(timer);
-  });
+  navigator.serviceWorker.addEventListener('message', (event: MessageEvent) => handleLocalSnooze(event.data));
 }
 
 // ---------- sync ----------

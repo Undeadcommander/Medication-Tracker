@@ -69,6 +69,7 @@ export function primeLogsByMed(logs: DoseLog[], groups: DoseLog[][]): void {
 
 /** Dose logs grouped by medication (once per log array, derived from the previous one when it can be). */
 export function logsByMed(logs: DoseLog[]): Map<string, DoseLog[]> {
+  if (!logs.length) return EMPTY_MAP;
   let m = byMedCache.get(logs);
   if (!m) {
     m = (lastGrouping && regroup(lastGrouping, logs)) || groupAll(logs);
@@ -79,6 +80,7 @@ export function logsByMed(logs: DoseLog[]): Map<string, DoseLog[]> {
   }
   return m;
 }
+const EMPTY_MAP = new Map<string, DoseLog[]>();
 
 /** Units one "taken" dose removes from supply. */
 export function unitsPerDose(med: Medication): number {
@@ -102,11 +104,19 @@ export function supplyOnHand(med: Medication, logs: DoseLog[]): number | undefin
   return value;
 }
 
+const isStandardIso = (s: string) => s.length === 24 && s[10] === 'T' && s[23] === 'Z';
+
 function countOnHand(med: Medication, own: DoseLog[], counted: number, countedAt: string): number {
-  const since = Date.parse(countedAt);
+  const stdCounted = isStandardIso(countedAt);
+  let since: number | null = null;
   let used = 0;
   for (const l of own) {
-    if (l.status === 'taken' && Date.parse(l.loggedAt) > since) used += l.supplyDeducted ?? unitsPerDose(med);
+    if (l.status !== 'taken') continue;
+    const after =
+      stdCounted && isStandardIso(l.loggedAt)
+        ? l.loggedAt > countedAt
+        : Date.parse(l.loggedAt) > (since ?? (since = Date.parse(countedAt)));
+    if (after) used += l.supplyDeducted ?? unitsPerDose(med);
   }
   const left = counted - used;
   return left > 0 ? Math.round(left * 1000) / 1000 : 0;

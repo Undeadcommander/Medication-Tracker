@@ -26,10 +26,11 @@ window.addEventListener('vite:preloadError', () => {
 });
 
 // Returning sessions (both guests and unlocked Google accounts) start reading local IndexedDB
-// before React mounts. index.html has already painted the themed topbar, greeting and date, so
-// waiting briefly (up to 80 ms; local IDB typically settles in 5–15 ms) lets React's very first
-// render paint real medications with zero "Checking cloud sync…" or "Loading…" flash.
-const LAUNCH_PRELOAD_WAIT_MS = 80;
+// before React mounts. index.html has already painted the themed topbar, greeting, date, and
+// "Loading…" spinner, so letting local preload finish (up to 1200 ms; fast devices settle in
+// 5–15 ms and mount immediately) prevents slow/cold mobile CPUs from burning 2–3 redundant
+// React renders and competing sync/WebLock work before medications are ready.
+const LAUNCH_PRELOAD_WAIT_MS = 1200;
 
 const saved = loadSession();
 const canPreload =
@@ -61,5 +62,12 @@ if (canPreload) {
     go();
   });
 } else {
+  // Release any unused warm IndexedDB handles if the session wasn't eligible for launch preload.
+  const w = (window as unknown as { __doselyWarm?: { data?: { promise: Promise<IDBDatabase> }; keys?: { promise: Promise<IDBDatabase> } } }).__doselyWarm;
+  if (w) {
+    delete (window as unknown as { __doselyWarm?: unknown }).__doselyWarm;
+    void w.data?.promise.then((db) => db.close()).catch(() => {});
+    void w.keys?.promise.then((db) => db.close()).catch(() => {});
+  }
   mount();
 }

@@ -5,8 +5,7 @@
 // Not React.lazy: a lazy component that's already loaded still goes through Suspense, which holds
 // it back (React throttles revealing it), and a failed load would throw with nothing to catch it.
 // Here a loaded dialog renders at once, and one that can't load says so, with a way to try again.
-import { useEffect, useState, type ComponentType } from 'react';
-import { Modal } from './Modal';
+import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
 
 /** Props every dialog here takes; `inline` is the locked account's unlock form, shown in the page. */
 interface Shared {
@@ -31,27 +30,33 @@ function LoadFailed({ inline, onClose, onRetry }: Shared & { onRetry: () => void
     );
   }
   const close = onClose ?? (() => {});
+  // Lightweight modal fallback without importing Modal.tsx into the initial startup bundle.
   return (
-    <Modal
-      title="Couldn't load"
-      onClose={close}
-      footer={
-        <>
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Couldn't load">
+        <header className="modal-header">
+          <h2>Couldn't load</h2>
+          <button type="button" className="btn btn-icon btn-ghost" aria-label="Close" onClick={close}>
+            ✕
+          </button>
+        </header>
+        <div className="modal-body">
+          <p className="muted" role="alert">
+            {text}
+          </p>
+        </div>
+        <footer className="modal-footer">
           <button type="button" className="btn btn-ghost" onClick={close}>
             Close
           </button>
           {retry}
-        </>
-      }
-    >
-      <p className="muted" role="alert">
-        {text}
-      </p>
-    </Modal>
+        </footer>
+      </div>
+    </div>
   );
 }
 
-export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>) {
+export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>, loadingFallback?: () => ReactNode) {
   let loaded: ComponentType<P> | undefined;
   let pending: Promise<ComponentType<P>> | undefined;
   /** Load the dialog's code (once; again after a failure). */
@@ -95,7 +100,8 @@ export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>
         />
       );
     }
-    // Loading: a dialog shows up a moment later; the unlock form has a place in the page meanwhile.
+    // Loading: a dialog shows up a moment later; full-page/inline views keep a spinner visible.
+    if (loadingFallback) return loadingFallback();
     return inline ? (
       <section className="empty card" role="status" aria-label="Loading">
         <span className="spinner" aria-hidden />
@@ -105,6 +111,16 @@ export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>
   return [OnDemand, preload] as const;
 }
 
+export const [SignInScreen, preloadSignInScreen] = onDemand(
+  () => import('./SignInScreen').then((m) => m.SignInScreen),
+  () => (
+    <main className="signin">
+      <div className="signin-card card" role="status" aria-label="Loading">
+        <span className="spinner" aria-hidden />
+      </div>
+    </main>
+  ),
+);
 export const [MedForm, preloadMedForm] = onDemand(() => import('./MedForm').then((m) => m.MedForm));
 export const [MedDetail, preloadMedDetail] = onDemand(() => import('./MedDetail').then((m) => m.MedDetail));
 export const [NotificationSettings, preloadNotificationSettings] = onDemand(() =>
@@ -121,17 +137,16 @@ export const [DeleteAccountDialog, preloadDeleteAccountDialog] = onDemand(() =>
   import('./DeleteAccountDialog').then((m) => m.DeleteAccountDialog),
 );
 
-/** Fetch every dialog's code, most used first (one that fails is tried again when it's opened). */
+/**
+ * Warm the two most common dialogs when the device has spare CPU/RAM. All dialog chunks are
+ * already precached on disk by the service worker, so we avoid compiling all 7 dialogs into V8
+ * heap on low-memory devices or immediately after launch.
+ */
 export function preloadDialogs(): void {
-  for (const preload of [
-    preloadMedDetail,
-    preloadMedForm,
-    preloadNotificationSettings,
-    preloadSyncEncryptionDialog,
-    preloadSignOutDialog,
-    preloadExportImportDialog,
-    preloadDeleteAccountDialog,
-  ]) {
+  const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number; connection?: { saveData?: boolean } }) : null;
+  if (nav?.connection?.saveData) return;
+  if (typeof nav?.deviceMemory === 'number' && nav.deviceMemory <= 2) return;
+  for (const preload of [preloadMedDetail, preloadMedForm]) {
     preload().catch(() => {});
   }
 }

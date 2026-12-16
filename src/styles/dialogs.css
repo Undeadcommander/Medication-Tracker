@@ -1,0 +1,492 @@
+/* Dialog-only styles (loaded lazily with Modal so first paint only parses main-screen CSS). */
+
+/* ---------- Detail ---------- */
+.detail-hero {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+.detail-swatch {
+  flex: none;
+  width: 14px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.detail-dose {
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+.detail-purpose {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+}
+.detail-boxed {
+  margin-top: 14px;
+}
+.detail-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 18px 0 4px;
+}
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.stat-label {
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+.stat-value {
+  font-weight: 700;
+}
+.stat-sub {
+  font-size: 0.8rem;
+}
+@media (max-width: 560px) {
+  .detail-stats {
+    grid-template-columns: 1fr;
+  }
+}
+.detail-h {
+  font-size: 1rem;
+  margin: 22px 0 8px;
+}
+.detail-h-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 22px 0 8px;
+}
+.detail-h-row .detail-h {
+  margin: 0;
+}
+.restart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-width: 420px;
+}
+.sched-start-locked {
+  margin: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+.detail-schedule p {
+  margin: 0 0 6px;
+}
+.detail-times {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.dose-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow: auto;
+}
+.dose-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.92rem;
+}
+.dose-list li > span:first-child {
+  flex: 1;
+}
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 10px 20px;
+  margin: 0;
+}
+.facts dt {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+.facts dd {
+  margin: 2px 0 0;
+}
+.detail-notes {
+  margin-top: 14px;
+}
+.detail-notes p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
+.info-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 8px;
+}
+.info-section summary {
+  padding: 10px 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.info-section p {
+  margin: 0;
+  padding: 0 14px 14px;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+}
+.detail-sources {
+  font-size: 0.88rem;
+}
+.detail-disclaimer {
+  font-size: 0.78rem;
+}
+
+.switch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  padding: 6px 0;
+}
+.switch-row input {
+  flex: none;
+  appearance: none;
+  width: 40px;
+  height: 24px;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--border);
+  position: relative;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.switch-row input::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+  transition: transform 0.15s;
+}
+.switch-row input:checked {
+  background: var(--primary);
+}
+.switch-row input:checked::after {
+  transform: translateX(16px);
+}
+
+/* ---------- Form ---------- */
+.medform {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 14px;
+}
+/* Grid items default to min-width: auto, so one wide native control would stretch its column
+   past the screen edge. */
+.form-grid > *,
+.sched-dates > * {
+  min-width: 0;
+}
+.lookup-status {
+  min-height: 1.3em;
+  font-size: 0.85rem;
+}
+.lookup-found {
+  color: var(--success);
+}
+.notify-row {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.more-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 14px;
+}
+.more-details > summary {
+  padding: 12px 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+.more-details[open] {
+  padding-bottom: 14px;
+}
+.more-details[open] > * + * {
+  margin-top: 14px;
+}
+.colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.color {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 3px solid transparent;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 2px var(--surface);
+}
+.color.on {
+  border-color: var(--text);
+}
+
+/* ---------- Schedule editor ---------- */
+.sched {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.sched legend {
+  margin-bottom: 8px;
+  padding: 0;
+}
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 560px) {
+  .preset-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.preset {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.preset input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.preset:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.preset.selected {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.preset-title {
+  font-weight: 700;
+  font-size: 0.92rem;
+}
+.preset-hint {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+.sched-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.sched-repeat {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-weight: 600;
+}
+.sched-num {
+  width: 84px;
+}
+.sched-unit {
+  width: auto;
+  min-width: 110px;
+}
+.weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+.weekday {
+  min-width: 0;
+  min-height: 42px;
+  /* Seven to a row leaves ~29px each at 320px: the browser's default side padding won't fit. */
+  padding: 0;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.weekday.on {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-contrast);
+}
+.weekday-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sched-times {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sched-times .field-hint,
+.sched-edit-note {
+  margin: 0;
+}
+.sched-edit-warn {
+  color: var(--warning);
+}
+.time-list {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.time-row {
+  display: flex;
+  gap: 6px;
+}
+.time-input {
+  width: 150px;
+}
+.sched-dates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 14px;
+}
+.sched-summary {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  font-size: 0.9rem;
+}
+
+/* ---------- Notifications ---------- */
+.notif {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.notif-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.notif-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-top: 7px;
+  border-radius: 999px;
+  background: var(--text-muted);
+}
+.notif-status.on .notif-dot {
+  background: var(--success);
+}
+.notif-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ios-steps {
+  margin: 0;
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.notif-summary {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+/* ---------- Cloud encryption dialog ---------- */
+.enc-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.enc-section h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+.enc-section .field-hint {
+  margin: 0;
+}
+.enc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.enc-recovery {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.enc-recovery-key {
+  font: 600 1.05rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.04em;
+  word-break: break-word;
+  user-select: all;
+  -webkit-user-select: all;
+}
+.enc-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+.enc-check input {
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  flex: none;
+}

@@ -32,7 +32,7 @@ function sameLogs(a: DoseLog[], b: DoseLog[]): boolean {
 function MedTileView({ med, medLogs, onHand, now, onOpen }: Props) {
   const today = dosesForDay([med], medLogs, now, now);
   const takenToday = today.filter((d) => d.status === 'taken').length;
-  const next = nextDoseFor(med, medLogs, now);
+  const next = nextDoseFor(med, medLogs, now, today);
   const daysLeft = supplyDaysLeft(med, onHand, now);
   const lowSupply = daysLeft !== null && daysLeft <= 7;
   const purpose = med.drugInfo?.purpose;

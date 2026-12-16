@@ -37,36 +37,69 @@ export class LocalCopyLockedError extends Error {
   }
 }
 
+interface WarmDbHandle {
+  closed: boolean;
+  promise: Promise<IDBDatabase>;
+}
+
+function takeWarmDataDb(): WarmDbHandle | null {
+  if (typeof window === 'undefined') return null;
+  const w = (window as unknown as { __doselyWarm?: { data?: WarmDbHandle } }).__doselyWarm;
+  if (!w?.data) return null;
+  const handle = w.data;
+  delete w.data;
+  return handle.closed ? null : handle;
+}
+
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 function openDb(): Promise<IDBDatabase> {
-  dbPromise ??= new Promise<IDBDatabase>((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB is not available'));
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      for (const s of [MEDS, LOGS, DECRYPTED, SEALED]) if (!db.objectStoreNames.contains(s)) db.createObjectStore(s);
-      if (db.objectStoreNames.contains('logs')) db.deleteObjectStore('logs'); // one record per log (pre-release layout)
-    };
-    req.onsuccess = () => {
-      const db = req.result;
+  if (dbPromise) return dbPromise;
+  const warm = takeWarmDataDb();
+  const p = (warm
+    ? warm.promise.then((db) => {
+        if (warm.closed || db.version !== DB_VERSION) {
+          try {
+            db.close();
+          } catch {
+            /* already closed */
+          }
+          throw new Error('Warm IndexedDB mismatch');
+        }
+        return db;
+      })
+    : new Promise<IDBDatabase>((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB is not available'));
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          for (const s of [MEDS, LOGS, DECRYPTED, SEALED]) if (!db.objectStoreNames.contains(s)) db.createObjectStore(s);
+          if (db.objectStoreNames.contains('logs')) db.deleteObjectStore('logs'); // one record per log (pre-release layout)
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
+        // onblocked: an older tab still has it open; it closes on `versionchange`, then this succeeds.
+      })
+  )
+    .then((db) => {
+      const clear = () => {
+        if (dbPromise === p) dbPromise = null;
+      };
       // A newer version of the app (another tab) wants to upgrade: let it.
       db.onversionchange = () => {
         db.close();
-        dbPromise = null;
+        clear();
       };
-      db.onclose = () => {
-        dbPromise = null;
-      };
-      resolve(db);
-    };
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
-    // onblocked: an older tab still has it open; it closes on `versionchange`, then this succeeds.
-  }).catch((e) => {
-    dbPromise = null;
-    throw e;
-  });
-  return dbPromise;
+      db.onclose = clear;
+      return db;
+    })
+    .catch((e) => {
+      if (dbPromise === p) dbPromise = null;
+      if (warm) return openDb();
+      throw e;
+    });
+  dbPromise = p;
+  return p;
 }
 
 const SEP = '\u0000';

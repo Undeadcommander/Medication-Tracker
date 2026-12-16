@@ -19,6 +19,18 @@ const CACHE_PREFIX = `dosely-shell-${SCOPE_URL.pathname}-`;
 const CACHE_NAME = `${CACHE_PREFIX}${PRECACHE_VERSION}`;
 const CACHE_ENABLED = PRECACHE_VERSION !== 'dev' && PRECACHE_ASSETS.length > 0;
 
+// Keep the active Cache handle open in memory so sequential boot fetches don't re-open CacheStorage.
+let activeCachePromise = null;
+function getActiveCache() {
+  if (!activeCachePromise) {
+    activeCachePromise = caches.open(CACHE_NAME).catch((err) => {
+      activeCachePromise = null;
+      throw err;
+    });
+  }
+  return activeCachePromise;
+}
+
 /**
  * Static app-shell precache: core HTML, icons, manifest and entry/dialog bundles (no user data).
  * Best-effort per asset so a transient network glitch during install never blocks the service
@@ -27,7 +39,7 @@ const CACHE_ENABLED = PRECACHE_VERSION !== 'dev' && PRECACHE_ASSETS.length > 0;
 async function precacheShell() {
   if (!CACHE_ENABLED || typeof caches === 'undefined') return;
   try {
-    const cache = await caches.open(CACHE_NAME);
+    const cache = await getActiveCache();
     // Fetch all assets in parallel, then store `./` only if the entry JS chunk(s) also succeeded so
     // an interrupted update can never cache an index.html whose entry bundle isn't cached yet.
     let htmlEntry = null;
@@ -113,7 +125,7 @@ async function matchPreviousCache(cacheKey) {
  * (e.g. offline right after an interrupted SW update).
  */
 async function cacheFirst(cacheKey, request, storeOnMiss, checkPreviousCaches) {
-  const cache = await caches.open(CACHE_NAME);
+  const cache = await getActiveCache();
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
   if (checkPreviousCaches) {

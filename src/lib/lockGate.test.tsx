@@ -613,6 +613,8 @@ async function mountApp() {
   root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
   await act(async () => root!.render(React.createElement(App)));
   await settle();
+  // Wait for any cold lazy-loaded screen chunk (e.g. SyncEncryptionDialog or SignInScreen) to finish transforming.
+  await until(() => !walkEls(fakeDoc.documentElement, (el) => el.getAttribute('aria-label') === 'Loading').length, 2000);
 }
 
 /** The in-memory storeSealed, put back before each test (some tests make it fail or wait). */

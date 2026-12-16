@@ -67,6 +67,9 @@ import {
   type SyncOp,
 } from './syncOps';
 import { mergeAppData } from './mergeData';
+import { encryptionMarker } from './encryptionMarker';
+
+export { encryptionMarker };
 
 export type SyncState = 'connecting' | 'synced' | 'saving' | 'offline' | 'error' | 'locked' | 'setup';
 /** checking: waiting for the account's encryption settings; needs-setup: encryption never set up. */
@@ -94,6 +97,8 @@ export interface SyncStatus {
   problemMessage?: string;
   /** Non-fatal problem worth showing (e.g. items that couldn't be decrypted). */
   warning?: string;
+  /** True only while this device's stored key is still being read from IndexedDB on launch. */
+  checkingLocalKey?: boolean;
   /**
    * The cloud copy has been read and shown on this device since sync started. Until then, a new
    * device may be missing medications that are on the user's other devices.
@@ -367,16 +372,6 @@ export async function releaseSyncClient(): Promise<void> {
 
 const encryptionKey = (uid: string) => `medtracker.e2ee.${uid}`;
 
-/** 'on': this account uses end-to-end encryption; 'off': the cloud said it doesn't (yet); null: not known here. */
-export function encryptionMarker(uid: string): 'on' | 'off' | null {
-  try {
-    const v = localStorage.getItem(encryptionKey(uid));
-    return v === '1' ? 'on' : v === '0' ? 'off' : null;
-  } catch {
-    return null;
-  }
-}
-
 function setEncryptionMarker(uid: string, on: boolean): void {
   try {
     // Once on, it stays on: it's only removed with the rest of the account's state (signing out).
@@ -602,8 +597,15 @@ export function startSync(opts: {
   ) => Promise<void>;
   /** Device key already read during launch preload, avoiding a second IndexedDB open on mount. */
   initialKey?: StoredKey | null;
-  /** Local UI is already painted from device storage: defer Firestore import/open until after first paint. */
-  deferConnect?: boolean;
+  /** In-flight device key read started by launch preload, reused instead of opening medtracker-keys twice. */
+  preloadKey?: Promise<StoredKey | null>;
+  /**
+   * Defer Firestore import/open until after first paint:
+   *  - `true`: local UI is already painted from device storage; connect right after first paint.
+   *  - `'when-open'`: wait for the local key check first; if unlocked or known unencrypted, wait
+   *    for local data to load and paint before loading Firebase; if genuinely locked, connect now.
+   */
+  deferConnect?: boolean | 'when-open';
 }): SyncHandle {
   const { uid, getLocal, applyRemote, onStatus, onAccountDeleted } = opts;
   const localReady = () => opts.localReady?.() ?? Promise.resolve();
@@ -700,6 +702,8 @@ export function startSync(opts: {
   let settingsUnreadable: string | undefined;
   let dataWarning: string | undefined;
 
+  let localKeyPending = !opts.initialKey;
+
   const emit = () => {
     if (stopped) return;
     const warning = [keyWarning, dataWarning].filter(Boolean).join(' ') || undefined;
@@ -722,7 +726,7 @@ export function startSync(opts: {
     } else {
       s = metaError
         ? { state: 'error', lock, message: metaError, problem: metaProblem ?? 'connection', warning, cloudLoaded }
-        : { state: 'connecting', lock, warning, cloudLoaded };
+        : { state: 'connecting', lock, warning, cloudLoaded, ...(localKeyPending && { checkingLocalKey: true }) };
     }
     const key = JSON.stringify(s);
     if (key !== lastStatus) {
@@ -1415,6 +1419,8 @@ export function startSync(opts: {
       metaProblem = 'settings';
     } else lock = meta ? 'locked' : meta === null ? 'needs-setup' : 'checking';
     emit();
+    // If Firestore connect was deferred while open locally, connect now so the lock screen gets meta.
+    if (!stopped && !ctx && !connecting) connect();
   }
 
   /** Delete what's left of the account in the cloud and leave the final marker. */
@@ -1709,6 +1715,7 @@ export function startSync(opts: {
   let deferredRaf: number | null = null;
   let deferredFallback: ReturnType<typeof setTimeout> | null = null;
   let deferredTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferredLocalTimer: ReturnType<typeof setTimeout> | null = null;
   function cancelDeferredConnect() {
     if (deferredRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(deferredRaf);
     deferredRaf = null;
@@ -1716,19 +1723,28 @@ export function startSync(opts: {
     deferredFallback = null;
     if (deferredTimer !== null) clearTimeout(deferredTimer);
     deferredTimer = null;
+    if (deferredLocalTimer !== null) clearTimeout(deferredLocalTimer);
+    deferredLocalTimer = null;
   }
   function connect() {
     cancelDeferredConnect();
     if (stopped || connecting) return;
     connecting = true;
-    // The settings are watched once the stored key is known, so they don't report "locked" first.
-    Promise.all([getDb(), keyLoaded])
-      .then(([c]) => {
-        if (stopped) return;
+    // Wait for the local device key check BEFORE importing Firebase/Firestore (~584 kB) and
+    // opening its IndexedDBs, so cold starts on slow devices never starve local unlock, and so
+    // the settings listener never reports "locked" before the stored key is known.
+    keyLoaded
+      .then(() => {
+        if (stopped) return null;
+        return getDb();
+      })
+      .then((c) => {
+        if (!c || stopped) return;
         ctx = c;
         watchMeta();
       })
       .catch((e) => {
+        if (stopped) return;
         metaError = describeError(e);
         metaProblem = isConnectionError(e) ? 'connection' : 'access';
         emit();
@@ -1784,8 +1800,9 @@ export function startSync(opts: {
   let keyLoaded: Promise<void>;
   if (opts.initialKey) {
     // Device key was already read during launch preload: start unlocked on tick 0 with zero flash.
-    dek = opts.initialKey.key;
-    dekKeyId = opts.initialKey.keyId;
+    const initial = opts.initialKey;
+    dek = initial.key;
+    dekKeyId = initial.keyId;
     dekStored = true;
     lock = 'unlocked';
     setEncryptionMarker(uid, true);
@@ -1793,17 +1810,62 @@ export function startSync(opts: {
     emit();
     watchOrphans();
     keyLoaded = Promise.resolve();
+    // Defense-in-depth: re-verify the stored key in the background after onChannel is attached,
+    // so if another tab locked/forgot or rotated the key while sync.ts was still importing,
+    // this tab drops the key immediately. (Avoid sealing here: if the key was removed by an
+    // encryption reset, the old key is retired and sealing would lock out unsynced edits; if
+    // another tab forgot the key, it already sealed the local copy before deleting the key.)
+    void localCopySettled(uid)
+      .then(() => loadDeviceKey(uid))
+      .then((stored) => {
+        if (stopped || dek !== initial.key) return;
+        if (!stored || stored.keyId !== initial.keyId) dropKey();
+      })
+      .catch(() => {});
   } else {
     emit();
     watchOrphans();
     // This device's stored key unlocks it right away (offline too), without waiting for Firestore.
     // (Not while this tab is still securing the local copy after a sign-out elsewhere: see secureLocalCopy.)
-    keyLoaded = localCopySettled(uid).then(() => loadDeviceKey(uid)).then((stored) => {
-      if (stored && !stopped && !dek) setKey(stored.key, stored.keyId);
-    });
+    keyLoaded = (opts.preloadKey ?? localCopySettled(uid).then(() => loadDeviceKey(uid)))
+      .then((stored) => {
+        localKeyPending = false;
+        if (stored && !stopped && !dek) setKey(stored.key, stored.keyId);
+        else emit();
+      })
+      .catch(() => {
+        localKeyPending = false;
+        emit();
+      });
   }
-  if (opts.deferConnect) scheduleConnectAfterPaint();
-  else connect();
+  if (opts.deferConnect === true) {
+    scheduleConnectAfterPaint();
+  } else if (opts.deferConnect === 'when-open') {
+    // Wait for the local key check first: if this device can open locally (stored key found or
+    // known unencrypted), finish loading & painting local data (or up to 4 s fallback if IDB stalls)
+    // before loading Firebase/Firestore.
+    void keyLoaded.then(() => {
+      if (stopped || ctx || connecting) return;
+      if (dek || encryptionMarker(uid) === 'off') {
+        let done = false;
+        const proceed = () => {
+          if (done || stopped || ctx || connecting) return;
+          done = true;
+          if (deferredLocalTimer !== null) {
+            clearTimeout(deferredLocalTimer);
+            deferredLocalTimer = null;
+          }
+          scheduleConnectAfterPaint();
+        };
+        deferredLocalTimer = setTimeout(proceed, 4000);
+        void localReady().then(proceed, proceed);
+      } else {
+        connect();
+      }
+    });
+  } else {
+    connect();
+  }
 
   // ---------- key actions ----------
   const need = () => {

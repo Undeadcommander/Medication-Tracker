@@ -110,4 +110,32 @@ describe('subscription registration', () => {
     expect(showNotification).toHaveBeenCalledTimes(1);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('disablePush skips /push/unsubscribe when no deviceId was ever created, and unsubscribes when one exists', async () => {
+    stubBrowser('https://srv.example/api');
+    const { disablePush, getDeviceId } = await load();
+
+    await disablePush();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const id = getDeviceId();
+    await disablePush();
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://srv.example/api/push/unsubscribe',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ deviceId: id }) }),
+    );
+  });
+
+  it('handleLocalSnooze schedules a snoozed notification for early SW messages', async () => {
+    stubBrowser('none');
+    const { handleLocalSnooze } = await load();
+    handleLocalSnooze({
+      type: 'snooze-local',
+      minutes: 10,
+      reminder: { id: 'med-1@1000', medId: 'med-1', at: NOW },
+    });
+    expect(showNotification).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(showNotification).toHaveBeenCalledTimes(1);
+  });
 });
