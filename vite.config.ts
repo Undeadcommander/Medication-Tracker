@@ -10,7 +10,7 @@ import { renderHeaders } from './scripts/cloudflareHeaders.ts';
 import firebaseConfig from './src/firebase-config.json' with { type: 'json' };
 
 // Cloudflare Pages builds expose the commit as CF_PAGES_COMMIT_SHA; the sign-in screen shows it as
-// "Build <sha>" (src/lib/auth.ts). An explicit VITE_BUILD_ID (GitHub Actions) wins.
+// "Build <sha>" (src/lib/auth.ts). An explicit VITE_BUILD_ID wins.
 if (!process.env.VITE_BUILD_ID && process.env.CF_PAGES_COMMIT_SHA) process.env.VITE_BUILD_ID = process.env.CF_PAGES_COMMIT_SHA;
 
 /**

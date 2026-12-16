@@ -72,10 +72,10 @@ describe('public/_headers', () => {
     expect(first!.lines.map((l) => l.split(':')[0])).toEqual(['Content-Security-Policy', 'X-Content-Type-Options', 'Referrer-Policy']);
   });
 
-  it("turns the app's CSP off for the fallback sign-in helpers (they must be framable and run inline code)", () => {
-    const auth = parseRules(template).find((r) => r.path === '/__/auth/*')!;
-    expect(auth.lines).toContain('! Content-Security-Policy');
-    expect(auth.lines.some((l) => l.startsWith('Content-Security-Policy:'))).toBe(false);
+  it("never turns the app's CSP off for a path (/__/auth/* is the Pages Function's, which sends Firebase's headers)", () => {
+    for (const rule of parseRules(template)) {
+      expect(rule.lines.some((l) => l.startsWith('! Content-Security-Policy')), rule.path).toBe(false);
+    }
   });
 
   it('gives each path at most one Cache-Control rule', () => {

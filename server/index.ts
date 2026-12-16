@@ -5,6 +5,7 @@ import * as webpush from 'web-push';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { proxyFirebaseAuth } from '../shared/authProxy';
 import { MAX_GROUP_DOSES, doseId, reminderText } from '../shared/reminderText';
 import type { PushDose, PushReminder } from '../shared/types';
 
@@ -602,13 +603,48 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'not found' });
 });
 
+// Firebase's sign-in helpers for builds with VITE_FIREBASE_SELF_HOSTED_AUTH=true: the same proxy the
+// Cloudflare Pages Function runs (shared/authProxy.ts), so sign-in stays on this server's origin.
+const AUTH_PROXY_MAX_BODY = 64 * 1024;
+app.use('/__/auth', async (req, res, next) => {
+  try {
+    let body: Uint8Array<ArrayBuffer> | undefined;
+    if (req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        if (size > AUTH_PROXY_MAX_BODY) {
+          res.status(413).type('text/plain').send('Request too large');
+          return;
+        }
+        chunks.push(chunk);
+      }
+      body = new Uint8Array(Buffer.concat(chunks));
+    }
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (typeof value === 'string') headers.set(name, value);
+    }
+    const url = new URL(req.originalUrl, 'http://localhost');
+    const upstream = await proxyFirebaseAuth(new Request(url, { method: req.method, headers, body }));
+    res.status(upstream.status);
+    upstream.headers.forEach((value, name) => {
+      // Node's fetch has already decoded the body, so its encoding and length no longer apply.
+      if (name !== 'content-encoding' && name !== 'content-length' && name !== 'set-cookie') res.setHeader(name, value);
+    });
+    for (const cookie of upstream.headers.getSetCookie()) res.append('Set-Cookie', cookie);
+    res.end(upstream.body ? Buffer.from(await upstream.arrayBuffer()) : undefined);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Static front end (production build).
 if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
   app.use(
     express.static(DIST_DIR, {
       index: false,
-      // Serve /__/auth/handler and /__/auth/iframe (self-hosted Firebase sign-in helpers) from *.html.
-      extensions: ['html'],
       setHeaders(res, filePath) {
         const base = path.basename(filePath);
         if (base === 'sw.js' || base === 'manifest.webmanifest') res.setHeader('Cache-Control', 'no-cache');
