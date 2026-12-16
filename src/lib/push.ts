@@ -8,7 +8,7 @@
 //             is open / not suspended.
 import type { DoseLog, Medication, PushDose, PushReminder } from '../../shared/types';
 import { occurrencesBetween } from '../../shared/schedule';
-import { GROUP_WINDOW_MS, MAX_GROUP_DOSES, doseId, reminderText } from '../../shared/reminderText';
+import { MAX_GROUP_DOSES, doseId, reminderText, splitIntoWindows } from '../../shared/reminderText';
 
 export type PushState = 'unsupported' | 'ios-needs-install' | 'denied' | 'default' | 'granted' | 'subscribed';
 
@@ -454,21 +454,11 @@ function reminderFor(doses: PushDose[]): PushReminder {
 const byTime = (a: PushDose, b: PushDose) => a.at - b.at || (a.medId < b.medId ? -1 : a.medId > b.medId ? 1 : 0);
 
 /**
- * Groups doses into notifications: a group starts at the earliest dose not yet grouped and takes
- * every dose due up to GROUP_WINDOW_MS after it (anchored, not chained), at most MAX_GROUP_DOSES.
- * It fires at its earliest dose. Exported for tests.
+ * Groups doses into notifications, one per window (see splitIntoWindows). Each fires at its
+ * earliest dose. Exported for tests.
  */
 export function groupDoses(doses: PushDose[]): PushReminder[] {
-  const sorted = [...doses].sort(byTime);
-  const out: PushReminder[] = [];
-  for (let i = 0; i < sorted.length; ) {
-    const anchor = sorted[i];
-    let j = i + 1;
-    while (j < sorted.length && j - i < MAX_GROUP_DOSES && sorted[j].at - anchor.at <= GROUP_WINDOW_MS) j++;
-    out.push(reminderFor(sorted.slice(i, j)));
-    i = j;
-  }
-  return out;
+  return splitIntoWindows([...doses].sort(byTime), (d) => d.at).map(reminderFor);
 }
 
 function buildReminders(
