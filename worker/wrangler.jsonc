@@ -18,9 +18,8 @@
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     // Exact origins allowed to call the API from a browser (comma-separated; no wildcards, so Cloudflare
-    // Pages preview URLs like <hash>.dosely-meds.pages.dev are intentionally rejected). The GitHub Pages
-    // origin stays while devices move to Cloudflare Pages; remove it once that site is retired.
-    "ALLOWED_ORIGINS": "https://dosely-meds.pages.dev,https://undeadcommander.github.io",
+    // Pages preview URLs like <hash>.dosely-meds.pages.dev are intentionally rejected).
+    "ALLOWED_ORIGINS": "https://dosely-meds.pages.dev",
     // Dev/test only: extra push-endpoint origins (e.g. a mock push service). Keep empty in production.
     "EXTRA_PUSH_ORIGINS": ""
   },

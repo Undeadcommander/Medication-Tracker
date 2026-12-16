@@ -26,7 +26,7 @@ export interface SyncOptions {
 
 export type SwMessage = { type: 'dose-taken'; medId: string; scheduledFor: string };
 
-/** Site base path: '/' locally, '/Medication-Tracker/' on GitHub Pages. */
+/** Site base path: '/' unless the build sets --base (e.g. '/Medication-Tracker/' for a subpath host). */
 const BASE = import.meta.env.BASE_URL;
 const ICON = `${BASE}icons/icon-192.png`;
 

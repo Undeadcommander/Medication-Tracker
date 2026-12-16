@@ -48,15 +48,6 @@ const mount = () => {
   );
 };
 
-// Old-address builds only (VITE_MIGRATE_TO, see README → "The old address"): a "Dosely is moving"
-// notice, loaded after startup so it never delays first paint. Other builds don't include it.
-const MIGRATE_TO: string | undefined = import.meta.env.VITE_MIGRATE_TO;
-if (MIGRATE_TO) {
-  setTimeout(() => {
-    void import('./components/MigrationBanner').then((m) => m.mountMigrationBanner(MIGRATE_TO)).catch(() => {});
-  }, 1500);
-}
-
 if (canPreload) {
   const ready = preloadLaunchData(saved.id, syncUid);
   let mounted = false;

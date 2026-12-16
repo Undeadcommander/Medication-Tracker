@@ -40,9 +40,9 @@ What the site serves besides the build:
 
 Cloudflare Pages preview deployments (`<hash>.dosely-meds.pages.dev`) work for looking around, but Google sign-in and the reminder server only accept the production address.
 
-**The old address (GitHub Pages).** [`.github/workflows/pages.yml`](.github/workflows/pages.yml) still publishes the same code to https://undeadcommander.github.io/Medication-Tracker/ (built with `--base=/Medication-Tracker/`) until every device has moved. Its build sets `VITE_MIGRATE_TO: 'https://dosely-meds.pages.dev/'`, so the old site shows a dismissible "Dosely is moving" notice with the steps below (remove that line and the build is otherwise identical to the new site's code). Browsers keep storage, service workers, Home Screen apps and push subscriptions per site, so on each device: let it finish syncing on the old address and make sure you know your sync passphrase or recovery key (guests: export a backup); open the new address (on iPhone/iPad, add it to the Home Screen first), sign in and unlock; turn on notifications there, then turn them off on the old address so reminders don't arrive twice. Accounts and cloud data are unaffected: they belong to the Firebase account, not the site's address. To retire the old address later: remove `https://undeadcommander.github.io` from `ALLOWED_ORIGINS` in [`worker/wrangler.jsonc`](worker/wrangler.jsonc) and redeploy the Worker, remove the old domain and redirect URI from Firebase and the Google OAuth client, delete `pages.yml` and turn off GitHub Pages in **Settings → Pages**.
+**The old address.** Dosely used to be published to GitHub Pages (https://undeadcommander.github.io/Medication-Tracker/). That address is retired: Pages is turned off, and it no longer has access to Google sign-in or the reminder server. Browsers keep storage, service workers and Home Screen apps per site, so a device still holding the old app has to move by hand: export a backup there (or let it sync), then open the new address and sign in.
 
-All paths (service worker, manifest, icons, API) are relative to the site's base path, so the same code runs at `/` and under `/Medication-Tracker/`.
+All paths (service worker, manifest, icons, API) are relative to the site's base path, so the same code also runs under a subpath (`vite build --base=/<path>/`).
 
 ### Google sign-in (Firebase project `sign-in-for-med`)
 
@@ -50,7 +50,7 @@ The public Firebase web config is committed in [`src/firebase-config.json`](src/
 
 Already configured in the Firebase console:
 - **Sign-in method:** Google is enabled.
-- **Authorized domains:** `localhost`, `dosely-meds.pages.dev`, `undeadcommander.github.io` (until the old address is retired), plus Firebase's defaults. A new domain (a custom domain, say) must be added under **Authentication → Settings → Authorized domains**, otherwise sign-in fails with `auth/unauthorized-domain`.
+- **Authorized domains:** `localhost`, `dosely-meds.pages.dev`, plus Firebase's defaults. A new domain (a custom domain, say) must be added under **Authentication → Settings → Authorized domains**, otherwise sign-in fails with `auth/unauthorized-domain`.
 
 Before inviting other people, publish the OAuth consent screen. In [Google Cloud Console → APIs & Services → OAuth consent screen](https://console.cloud.google.com/apis/credentials/consent?project=sign-in-for-med), add the app name, logo and privacy-policy link, then publish. Until then Google may show an "unverified app" warning.
 
@@ -58,8 +58,7 @@ How it works: sign-in uses a Google popup (a full-page redirect on an iPhone/iPa
 
 **iPhone/iPad Home Screen app (self-hosted sign-in helpers).** Safari blocks the third-party storage that redirect sign-in relies on when the sign-in pages live on another domain (`sign-in-for-med.firebaseapp.com`). Without a fix, the Home Screen app bounces back to the sign-in screen. So the site serves Firebase's sign-in helper pages from its own origin. The production builds set `VITE_FIREBASE_SELF_HOSTED_AUTH=true`, which makes `authDomain` the site itself (e.g. `dosely-meds.pages.dev`), so sign-in never leaves the app's own origin. Local development (plain `http://`) keeps using `firebaseapp.com`.
 - **Cloudflare Pages: a proxy.** [`functions/__/auth/[[path]].ts`](functions/__/auth/%5B%5Bpath%5D%5D.ts) forwards `/__/auth/*` to `https://sign-in-for-med.firebaseapp.com/__/auth/*` ([`shared/authProxy.ts`](shared/authProxy.ts)). This is Option 3 of Firebase's ["Best practices for using signInWithRedirect"](https://firebase.google.com/docs/auth/web/redirect-best-practices), the one Firebase recommends: the helpers are always Google's current ones. It runs only for `/__/auth/*` (sign-in), within the free Workers allowance.
-- **GitHub Pages, and the fallback: copies.** GitHub Pages can't run code, so it serves the copies in [`public/__/auth/`](public/__/auth/) (Option 4: `handler` and `iframe` saved as `.html`). Google updates the real files, so copies go stale; on Cloudflare they are used only if the proxy function is deleted (an instant rollback). Remove them once the old address is retired.
-- The Google OAuth client ("Web client (auto created by Google Service)" in [Google Cloud → Credentials](https://console.cloud.google.com/apis/credentials?project=sign-in-for-med)) lists `https://dosely-meds.pages.dev/__/auth/handler` and `https://undeadcommander.github.io/Medication-Tracker/__/auth/handler` as authorized redirect URIs. A new host or path needs its own entry.
+- The Google OAuth client ("Web client (auto created by Google Service)" in [Google Cloud → Credentials](https://console.cloud.google.com/apis/credentials?project=sign-in-for-med)) lists `https://dosely-meds.pages.dev/__/auth/handler` as an authorized redirect URI. A new host or path needs its own entry.
 
 ### Push notifications
 
@@ -73,7 +72,7 @@ The recommended host is **Cloudflare Workers** (free plan), using the Worker in 
 1. `cd worker && npm ci`
 2. `npx wrangler login` (opens a browser; a free Cloudflare account is enough).
 3. Generate VAPID keys: `npm run gen-vapid` (prints `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`; writes nothing to disk).
-4. `npx wrangler deploy` — creates the Worker, its Durable Object and the cron, and prints the URL `https://dosely-push.<your-subdomain>.workers.dev` (the first deploy asks you to pick a `workers.dev` subdomain). `ALLOWED_ORIGINS` is already set in [`worker/wrangler.jsonc`](worker/wrangler.jsonc) to `https://dosely-meds.pages.dev` and the old `https://undeadcommander.github.io` (edit `vars` there for another front-end origin; comma-separated exact origins, no wildcards).
+4. `npx wrangler deploy` — creates the Worker, its Durable Object and the cron, and prints the URL `https://dosely-push.<your-subdomain>.workers.dev` (the first deploy asks you to pick a `workers.dev` subdomain). `ALLOWED_ORIGINS` is already set in [`worker/wrangler.jsonc`](worker/wrangler.jsonc) to `https://dosely-meds.pages.dev` (edit `vars` there for another front-end origin; comma-separated exact origins, no wildcards).
 5. Set the three secrets (all three are required; each takes effect right away with no redeploy needed):
    - `npx wrangler secret put VAPID_PUBLIC_KEY`
    - `npx wrangler secret put VAPID_PRIVATE_KEY`
@@ -134,7 +133,7 @@ Other devices remove their copies and sign out when they next see the marker, in
 - **Limits.**
   - If you lose **both** the passphrase and the recovery key, the cloud copy can't be decrypted by anyone. Data on your devices is kept, and you can start over from one of them.
   - Firestore still sees metadata: how many medication documents and log documents exist, random medication and log IDs, month names and shard numbers, which medications are deleted, write times, and approximate sizes (rounded up by padding).
-  - The app code served from Cloudflare Pages (and GitHub Pages, until it's retired) is trusted. Whoever controls this repo or its deployments could ship code that reads your key or data on your device.
+  - The app code served from Cloudflare Pages is trusted. Whoever controls this repo or its deployments could ship code that reads your key or data on your device.
   - iPhone: Safari and the Home Screen app have separate storage, so each needs unlocking once. If Safari clears the site's data, you'll be asked to unlock again.
   - An outdated copy of the app left open in a tab could still upload a dose log in plaintext to an old monthly document (the rules reject plaintext medications and plaintext in shard documents). It's re-encrypted and moved at the next sync.
 - **Rules:** they allow `meds`, `logs` and `meta` for the owner only; accept medications only encrypted (or as a final deletion marker); check every dose log written to a shard document is encrypted; refuse new data once an account is being deleted; and keep a finished deletion marker for good. They were tested in the Firestore emulator. Publish them before deploying a version of the app that writes shard documents. To change them, edit [`firebase/firestore.rules`](firebase/firestore.rules) and publish it in **Firebase console → Firestore → Rules** (or with `npx firebase-tools deploy --only firestore:rules --project sign-in-for-med`).

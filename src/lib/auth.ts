@@ -19,8 +19,8 @@ export interface User {
 const env = import.meta.env;
 const pick = (fromEnv: string | undefined, fromFile: string) => (fromEnv ?? '').trim() || fromFile.trim();
 /**
- * Self-hosted sign-in helpers (public/__/auth/*, copied from <project>.firebaseapp.com/__/auth/).
- * When enabled, authDomain points at this site, e.g. "undeadcommander.github.io/Medication-Tracker",
+ * Self-hosted sign-in helpers (/__/auth/*, proxied from <project>.firebaseapp.com/__/auth/ by
+ * functions/__/auth/[[path]].ts). When enabled, authDomain points at this site, e.g. "dosely-meds.pages.dev",
  * and the SDK then uses https://<that>/__/auth/handler. Sign-in stays on the app's own origin, which
  * Safari requires for redirect sign-in in iPhone/iPad Home Screen apps (no third-party storage there).
  * The Google OAuth client must list https://<that>/__/auth/handler as an authorized redirect URI.

@@ -400,8 +400,8 @@ app.use('/api', (_req, res, next) => {
   next();
 });
 
-// CORS for a front end hosted elsewhere (e.g. GitHub Pages). ALLOWED_ORIGINS is a comma-separated
-// list of exact origins such as "https://undeadcommander.github.io". Same-origin use needs none.
+// CORS for a front end hosted elsewhere (e.g. Cloudflare Pages). ALLOWED_ORIGINS is a comma-separated
+// list of exact origins such as "https://dosely-meds.pages.dev". Same-origin use needs none.
 const allowedOrigins = new Set(
   (process.env.ALLOWED_ORIGINS ?? '')
     .split(',')
