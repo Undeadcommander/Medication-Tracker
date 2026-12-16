@@ -1,0 +1,45 @@
+# Cloudflare Pages response headers (https://developers.cloudflare.com/pages/configuration/headers/).
+# This is a template: the build (vite.config.ts → scripts/cloudflareHeaders.ts) fills in the
+# {{placeholders}} and writes dist/_headers. Rules apply in file order, a header set by two matching
+# rules is joined with a comma, and "! Name" removes what an earlier rule added, so each path below
+# gets exactly one Cache-Control and one Content-Security-Policy.
+#
+# CSP notes:
+# - script-src: index.html's two inline boot scripts are allowed by hash ({{INLINE_SCRIPT_HASHES}},
+#   recomputed every build). apis.google.com serves the loader Firebase Auth uses for its sign-in
+#   iframe and popup.
+# - style-src 'unsafe-inline': the entry CSS is inlined into index.html for first paint, and Google's
+#   sign-in loader styles its hidden iframe with a style attribute. Blocking inline styles would add
+#   little here (React escapes all content) and risks a visible sign-in iframe.
+# - connect-src: the reminder server ({{API_ORIGIN}}, from VITE_API_BASE), Firebase Auth and Firestore,
+#   Google profile photos (fetched for the offline avatar cache), and the NLM/openFDA drug lookups.
+# - frame-src: Firebase's sign-in iframe. It is this site's own /__/auth/iframe in production (see
+#   functions/__/auth/), and {{FIREBASE_AUTH_ORIGIN}} wherever sign-in isn't self-hosted.
+# - A new browser-side origin (API, image host, script) must be added here, or the browser blocks it.
+# - Responses from Pages Functions (/__/auth/*) don't get these headers: the proxy passes Firebase's own.
+
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' {{INLINE_SCRIPT_HASHES}} https://apis.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.googleusercontent.com; connect-src 'self' {{API_ORIGIN}} https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://*.googleusercontent.com https://clinicaltables.nlm.nih.gov https://rxnav.nlm.nih.gov https://api.fda.gov; frame-src 'self' {{FIREBASE_AUTH_ORIGIN}}; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+# Fallback copies of Firebase's sign-in helpers (used only if functions/__/auth/ is removed). They
+# run their own inline script and the iframe must be framable by this site, so the app's CSP is off.
+/__/auth/*
+  ! Content-Security-Policy
+  Cache-Control: no-cache
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/
+  Cache-Control: no-cache
+
+/index.html
+  Cache-Control: no-cache
+
+/sw.js
+  Cache-Control: no-cache
+
+/manifest.webmanifest
+  Cache-Control: no-cache

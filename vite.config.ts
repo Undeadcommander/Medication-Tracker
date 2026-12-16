@@ -5,6 +5,13 @@ import { resolve } from 'node:path';
 import { configDefaults } from 'vitest/config';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+// Explicit extension and import attributes keep this config loadable by Vite's native config loader.
+import { renderHeaders } from './scripts/cloudflareHeaders.ts';
+import firebaseConfig from './src/firebase-config.json' with { type: 'json' };
+
+// Cloudflare Pages builds expose the commit as CF_PAGES_COMMIT_SHA; the sign-in screen shows it as
+// "Build <sha>" (src/lib/auth.ts). An explicit VITE_BUILD_ID (GitHub Actions) wins.
+if (!process.env.VITE_BUILD_ID && process.env.CF_PAGES_COMMIT_SHA) process.env.VITE_BUILD_ID = process.env.CF_PAGES_COMMIT_SHA;
 
 /**
  * Production startup optimizations:
@@ -13,11 +20,15 @@ import react from '@vitejs/plugin-react';
  * 2. Stamps dist/sw.js with a content-hashed PRECACHE_VERSION and PRECACHE_ASSETS manifest for
  *    instant Cache-First repeat launches (excluding Firebase and the 1.7 MB zxcvbn engine so
  *    guests don't download them; Firebase chunks are runtime-cached on first use for signed-in users).
+ * 3. Writes dist/_headers (Cloudflare Pages security and cache headers) from public/_headers, with
+ *    the Content-Security-Policy hashes of the built index.html's inline scripts.
  */
 function instantStartupPlugin(): Plugin {
   let outDir = 'dist';
   let publicDir = 'public';
   let shouldWrite = true;
+  let apiBase: string | undefined;
+  let firebaseAuthDomain = firebaseConfig.authDomain;
   let precacheAssets: string[] = [];
   let precacheVersion = 'dev';
 
@@ -42,6 +53,9 @@ function instantStartupPlugin(): Plugin {
       outDir = resolve(config.root, config.build.outDir);
       publicDir = config.publicDir;
       shouldWrite = config.build.write !== false;
+      apiBase = config.env.VITE_API_BASE;
+      // Same override rule as src/lib/auth.ts, so a build with another Firebase project can frame its sign-in iframe.
+      firebaseAuthDomain = String(config.env.VITE_FIREBASE_AUTH_DOMAIN ?? '').trim() || firebaseConfig.authDomain;
     },
     generateBundle(_options, bundle) {
       const htmlAsset = bundle['index.html'];
@@ -108,8 +122,18 @@ function instantStartupPlugin(): Plugin {
       if (!src.includes(versionMarker) || !src.includes(assetsMarker)) {
         throw new Error('public/sw.js is missing PRECACHE_VERSION or PRECACHE_ASSETS markers');
       }
+      const headers = renderHeaders(readFileSync(resolve(publicDir, '_headers'), 'utf8'), {
+        html: readFileSync(resolve(outDir, 'index.html'), 'utf8'),
+        apiBase,
+        firebaseAuthDomain,
+      });
+      writeFileSync(resolve(outDir, '_headers'), headers, 'utf8');
+
+      // The service worker replays the cached page with the headers it was stored with (CSP included),
+      // so a headers-only change must also bump the cache version, or devices keep the old policy.
+      const version = createHash('sha256').update(precacheVersion).update('\0').update(headers).digest('hex').slice(0, 12);
       const next = src
-        .replace(versionMarker, `const PRECACHE_VERSION = '${precacheVersion}';`)
+        .replace(versionMarker, `const PRECACHE_VERSION = '${version}';`)
         .replace(assetsMarker, `const PRECACHE_ASSETS = ${JSON.stringify(precacheAssets)};`);
       writeFileSync(swPath, next, 'utf8');
     },

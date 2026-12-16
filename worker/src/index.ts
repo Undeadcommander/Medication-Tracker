@@ -51,8 +51,8 @@ export default {
       return withHeaders(jsonError('not found', 404), {});
     }
 
-    // CORS for the front end on GitHub Pages. ALLOWED_ORIGINS is a comma-separated list of exact
-    // origins such as "https://undeadcommander.github.io" (same rule as server/index.ts).
+    // CORS for the front end (Cloudflare Pages). ALLOWED_ORIGINS is a comma-separated list of exact
+    // origins such as "https://dosely-meds.pages.dev" (same rule as server/index.ts).
     const allowed = allowedOrigins(env);
     const origin = request.headers.get('Origin');
     const cors: Record<string, string> =

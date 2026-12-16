@@ -5,3 +5,4 @@ server/data/
 .env.local
 *.log
 *.tsbuildinfo
+.wrangler/
