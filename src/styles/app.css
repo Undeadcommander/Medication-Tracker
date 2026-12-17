@@ -199,10 +199,16 @@
   right: 0;
   top: calc(100% + 8px);
   width: 280px;
+  max-height: calc(100dvh - 76px - env(safe-area-inset-bottom));
+  overflow-y: auto;
   padding: 8px;
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-lg);
+}
+.account-menu-list {
+  display: flex;
+  flex-direction: column;
 }
 .account-identity {
   display: flex;
@@ -236,6 +242,46 @@
 .account-item:focus-visible {
   background: var(--surface-2);
 }
+/* TEMP_BOOT_LOG START: remove with bootTiming.ts & BootLogPanel.tsx after iOS diagnosis */
+.account-perf-wrap {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+.account-perf-toggle {
+  font-size: 0.82rem;
+  min-height: 44px;
+  padding: 6px 10px;
+}
+.account-perf {
+  padding: 6px 8px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.account-perf-code {
+  margin: 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: all;
+  -webkit-user-select: all;
+}
+.account-perf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+/* TEMP_BOOT_LOG END */
 
 /* ---------- Empty state ---------- */
 .empty {

@@ -102,6 +102,20 @@ function openDb(): Promise<IDBDatabase> {
   return p;
 }
 
+/** Run an IndexedDB operation, reopening once if the cached connection closed meanwhile (e.g. iOS resume). */
+async function withDb<T>(fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
+  const db = await openDb();
+  try {
+    return await fn(db);
+  } catch (e) {
+    if (e instanceof Error && e.name === 'InvalidStateError') {
+      dbPromise = null;
+      return fn(await openDb());
+    }
+    throw e;
+  }
+}
+
 const SEP = '\u0000';
 const key = (owner: string, id: string) => owner + SEP + id;
 const range = (owner: string) => IDBKeyRange.bound(owner + SEP, owner + SEP + '￿');
@@ -166,8 +180,7 @@ async function readAccount(tx: IDBTransaction, userId: string): Promise<AppData>
 }
 
 export async function loadAccount(userId: string): Promise<AppData> {
-  const db = await openDb();
-  return readAccount(db.transaction([MEDS, LOGS], 'readonly'), userId);
+  return withDb((db) => readAccount(db.transaction([MEDS, LOGS], 'readonly'), userId));
 }
 
 /** What changed between two versions of an account's data, item by item. */
@@ -225,9 +238,10 @@ export function applyChanges(data: AppData, c: Changes): AppData {
 /** Save changes to the readable copy. Rejects with LocalCopyLockedError (writing nothing) if it's sealed. */
 export async function writeChanges(userId: string, c: Changes): Promise<void> {
   if (!hasChanges(c)) return;
-  const db = await openDb();
-  const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
-  await unlessSealed(tx, userId, () => putChanges(tx, userId, c));
+  await withDb((db) => {
+    const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
+    return unlessSealed(tx, userId, () => putChanges(tx, userId, c));
+  });
 }
 
 function putChanges(tx: IDBTransaction, userId: string, c: Changes): void {
@@ -291,30 +305,33 @@ function putAccount(tx: IDBTransaction, userId: string, data: AppData): void {
 
 /** Replace all of an account's data. Rejects with LocalCopyLockedError (writing nothing) if it's sealed. */
 export async function replaceAccount(userId: string, data: AppData): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
-  await unlessSealed(tx, userId, () => putAccount(tx, userId, data));
+  await withDb((db) => {
+    const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
+    return unlessSealed(tx, userId, () => putAccount(tx, userId, data));
+  });
 }
 
 /** Remove an account's data from this device, including its encrypted copy (unless `keepSealed`). */
 export async function deleteAccount(userId: string, opts: { keepSealed?: boolean } = {}): Promise<void> {
-  const db = await openDb();
-  const stores = opts.keepSealed ? [MEDS, LOGS] : [MEDS, LOGS, SEALED];
-  const tx = db.transaction(stores, 'readwrite');
-  for (const s of stores) tx.objectStore(s).delete(range(userId));
-  await done(tx);
+  await withDb((db) => {
+    const stores = opts.keepSealed ? [MEDS, LOGS] : [MEDS, LOGS, SEALED];
+    const tx = db.transaction(stores, 'readwrite');
+    for (const s of stores) tx.objectStore(s).delete(range(userId));
+    return done(tx);
+  });
 }
 
 // ---------- a locked account's encrypted copy ----------
 
 /** The account's encrypted copy made with this key, if any. */
 export async function loadSealed<T>(userId: string, keyId: string): Promise<T | undefined> {
-  const db = await openDb();
-  const tx = db.transaction(SEALED, 'readonly');
-  return new Promise((resolve, reject) => {
-    const req = tx.objectStore(SEALED).get(key(userId, keyId));
-    req.onsuccess = () => resolve(req.result as T | undefined);
-    req.onerror = () => reject(req.error);
+  return withDb((db) => {
+    const tx = db.transaction(SEALED, 'readonly');
+    return new Promise((resolve, reject) => {
+      const req = tx.objectStore(SEALED).get(key(userId, keyId));
+      req.onsuccess = () => resolve(req.result as T | undefined);
+      req.onerror = () => reject(req.error);
+    });
   });
 }
 
@@ -327,103 +344,110 @@ export async function loadSealed<T>(userId: string, keyId: string): Promise<T | 
  * yet is refused, see LocalCopyLockedError) until it's put back (restoreSealed, clearSealedMark).
  */
 export async function storeSealed(userId: string, keyId: string, sealed: unknown, encrypted: AppData): Promise<boolean> {
-  const db = await openDb();
-  const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
-  const finished = done(tx);
-  finished.catch(() => {}); // (awaited below; this just keeps an early throw from leaving it unhandled)
-  let unchanged = false;
-  try {
-    // Requests chained from here keep the transaction open (a readwrite one also holds off other
-    // tabs' writes to these stores until it ends).
-    const current = await readAccount(tx, userId);
-    unchanged = JSON.stringify(current) === JSON.stringify(encrypted);
-  } catch {
-    /* read failed: the transaction aborts on its own */
-  }
-  if (!unchanged) {
+  return withDb(async (db) => {
+    const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
+    const finished = done(tx);
+    finished.catch(() => {}); // (awaited below; this just keeps an early throw from leaving it unhandled)
+    let unchanged = false;
     try {
-      tx.abort();
+      // Requests chained from here keep the transaction open (a readwrite one also holds off other
+      // tabs' writes to these stores until it ends).
+      const current = await readAccount(tx, userId);
+      unchanged = JSON.stringify(current) === JSON.stringify(encrypted);
     } catch {
-      /* already finished */
+      /* read failed: the transaction aborts on its own */
     }
-    await finished.catch(() => {});
-    return false;
-  }
-  if (sealed !== null) tx.objectStore(SEALED).put(sealed, key(userId, keyId));
-  tx.objectStore(SEALED).put({ keyId, at: Date.now() }, key(userId, SEALED_MARK));
-  tx.objectStore(MEDS).delete(range(userId));
-  tx.objectStore(LOGS).delete(range(userId));
-  await finished;
-  return true;
+    if (!unchanged) {
+      try {
+        tx.abort();
+      } catch {
+        /* already finished */
+      }
+      await finished.catch(() => {});
+      return false;
+    }
+    if (sealed !== null) tx.objectStore(SEALED).put(sealed, key(userId, keyId));
+    tx.objectStore(SEALED).put({ keyId, at: Date.now() }, key(userId, SEALED_MARK));
+    tx.objectStore(MEDS).delete(range(userId));
+    tx.objectStore(LOGS).delete(range(userId));
+    await finished;
+    return true;
+  });
 }
 
 /** Unlocked: put the readable copy back and remove the encrypted one (and the sealed mark), in one transaction. */
 export async function restoreSealed(userId: string, keyId: string, data: AppData): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
-  putAccount(tx, userId, data);
-  tx.objectStore(SEALED).delete(key(userId, keyId));
-  tx.objectStore(SEALED).delete(key(userId, SEALED_MARK));
-  await done(tx);
+  await withDb((db) => {
+    const tx = db.transaction([MEDS, LOGS, SEALED], 'readwrite');
+    putAccount(tx, userId, data);
+    tx.objectStore(SEALED).delete(key(userId, keyId));
+    tx.objectStore(SEALED).delete(key(userId, SEALED_MARK));
+    return done(tx);
+  });
 }
 
 /** Unlocked with nothing to put back (none encrypted with this key): readable data may be written again. */
 export async function clearSealedMark(userId: string): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(SEALED, 'readwrite');
-  tx.objectStore(SEALED).delete(key(userId, SEALED_MARK));
-  await done(tx);
+  await withDb((db) => {
+    const tx = db.transaction(SEALED, 'readwrite');
+    tx.objectStore(SEALED).delete(key(userId, SEALED_MARK));
+    return done(tx);
+  });
 }
 
 /** The account's local copy is marked sealed (see storeSealed). */
 export async function isSealed(userId: string): Promise<boolean> {
-  const db = await openDb();
-  const tx = db.transaction(SEALED, 'readonly');
-  return new Promise((resolve, reject) => {
-    const req = tx.objectStore(SEALED).get(key(userId, SEALED_MARK));
-    req.onsuccess = () => resolve(req.result !== undefined);
-    req.onerror = () => reject(req.error);
+  return withDb((db) => {
+    const tx = db.transaction(SEALED, 'readonly');
+    return new Promise((resolve, reject) => {
+      const req = tx.objectStore(SEALED).get(key(userId, SEALED_MARK));
+      req.onsuccess = () => resolve(req.result !== undefined);
+      req.onerror = () => reject(req.error);
+    });
   });
 }
 
 // ---------- decrypted-item cache for cloud sync ----------
 
 export async function loadDecrypted(uid: string): Promise<Map<string, unknown>> {
-  const db = await openDb();
-  const tx = db.transaction(DECRYPTED, 'readonly');
-  const store = tx.objectStore(DECRYPTED);
-  const [keys, values] = await Promise.all([
-    new Promise<IDBValidKey[]>((resolve, reject) => {
-      const req = store.getAllKeys(range(uid));
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    }),
-    getAll<unknown>(store, uid),
-  ]);
-  const prefix = uid.length + 1;
-  const out = new Map<string, unknown>();
-  keys.forEach((k, i) => out.set(String(k).slice(prefix), values[i]));
-  return out;
+  return withDb(async (db) => {
+    const tx = db.transaction(DECRYPTED, 'readonly');
+    const store = tx.objectStore(DECRYPTED);
+    const [keys, values] = await Promise.all([
+      new Promise<IDBValidKey[]>((resolve, reject) => {
+        const req = store.getAllKeys(range(uid));
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      }),
+      getAll<unknown>(store, uid),
+    ]);
+    const prefix = uid.length + 1;
+    const out = new Map<string, unknown>();
+    keys.forEach((k, i) => out.set(String(k).slice(prefix), values[i]));
+    return out;
+  });
 }
 
 export async function saveDecrypted(uid: string, put: [string, unknown][], del: string[]): Promise<void> {
   if (!put.length && !del.length) return;
-  const db = await openDb();
-  const tx = db.transaction(DECRYPTED, 'readwrite');
-  const store = tx.objectStore(DECRYPTED);
-  for (const [k, v] of put) store.put(v, key(uid, k));
-  for (const k of del) store.delete(key(uid, k));
-  await done(tx);
+  await withDb((db) => {
+    const tx = db.transaction(DECRYPTED, 'readwrite');
+    const store = tx.objectStore(DECRYPTED);
+    for (const [k, v] of put) store.put(v, key(uid, k));
+    for (const k of del) store.delete(key(uid, k));
+    return done(tx);
+  });
 }
 
 /** Forget decrypted items: one account's, or (no uid) everyone's. */
 export async function clearDecrypted(uid?: string): Promise<void> {
   try {
-    const db = await openDb();
-    const tx = db.transaction(DECRYPTED, 'readwrite');
-    if (uid) tx.objectStore(DECRYPTED).delete(range(uid));
-    else tx.objectStore(DECRYPTED).clear();
-    await done(tx);
+    await withDb((db) => {
+      const tx = db.transaction(DECRYPTED, 'readwrite');
+      if (uid) tx.objectStore(DECRYPTED).delete(range(uid));
+      else tx.objectStore(DECRYPTED).clear();
+      return done(tx);
+    });
   } catch {
     /* nothing stored */
   }

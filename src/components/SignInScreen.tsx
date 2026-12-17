@@ -11,7 +11,6 @@ import {
   signInWithGoogle,
   type User,
 } from '../lib/auth';
-import { preloadSync } from '../lib/sync';
 
 /** Back in the app with no result after this long: the result probably isn't coming. */
 const STALL_AFTER_RETURN_MS = 8_000;
@@ -162,7 +161,7 @@ export function SignInScreen({ onSignIn, initialError = null, notice = null, wai
     setError(null);
     // Opens the popup before anything else is awaited (Safari needs it inside the tap).
     const pending = signInWithGoogle();
-    preloadSync(); // fetch the sync code while the user is on Google's page
+    void import('../lib/sync').then((m) => m.preloadSync()).catch(() => {}); // fetch the sync code while the user is on Google's page
     try {
       const user = await pending;
       if (user) deliver(seq, user);

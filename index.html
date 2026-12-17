@@ -85,6 +85,31 @@
     <script>
       // The greeting and date, as App shows them.
       try {
+        // TEMP_BOOT_LOG: capture early script/rAF paint and last-hidden timestamps (isolated so it can never block boot).
+        try {
+          var bootNowMs = typeof performance !== 'undefined' && performance.now ? Math.round(performance.now()) : 0;
+          var lastHidden = 0;
+          var lastExit = '';
+          try {
+            lastHidden = Number(localStorage.getItem('medtracker.lastHiddenAt') || '0') || 0;
+            lastExit = localStorage.getItem('medtracker.lastExit') || '';
+          } catch (e) {}
+          window.__doselyPerf = {
+            scriptMs: bootNowMs,
+            rafMs: null,
+            timeOrigin: typeof performance !== 'undefined' && performance.timeOrigin ? Math.round(performance.timeOrigin) : Date.now(),
+            lastHiddenAt: lastHidden,
+            lastExit: lastExit,
+            visAtBoot: document.visibilityState || '',
+          };
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(function () {
+              if (window.__doselyPerf && window.__doselyPerf.rafMs === null && typeof performance !== 'undefined' && performance.now) {
+                window.__doselyPerf.rafMs = Math.round(performance.now());
+              }
+            });
+          }
+        } catch (e) {}
         var bootSession = JSON.parse(localStorage.getItem('medtracker.session') || 'null');
         var bootNow = new Date();
         var bootHour = bootNow.getHours();

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { initials, type User } from '../lib/auth';
 import { clearCachedAvatar, evictAvatarSwEntry, readCachedAvatar, warmCachedAvatar } from '../lib/avatarCache';
+import { BootLogPanel } from './BootLogPanel'; // TEMP_BOOT_LOG
 import type { SyncStatus } from '../lib/sync';
 
 interface Props {
@@ -148,7 +149,7 @@ export function AccountMenu({ user, syncStatus, onNotifications, onExportImport,
         <Avatar user={user} />
       </button>
       {open && (
-        <div className="account-menu card" role="menu">
+        <div className="account-menu card">
           <div className="account-identity">
             <Avatar user={user} size={44} />
             <div>
@@ -169,32 +170,35 @@ export function AccountMenu({ user, syncStatus, onNotifications, onExportImport,
               )}
             </div>
           </div>
-          {onNotifications && (
-            <button type="button" role="menuitem" className="account-item" onClick={choose(onNotifications)}>
-              🔔 Notification settings
+          <div className="account-menu-list" role="menu">
+            {onNotifications && (
+              <button type="button" role="menuitem" className="account-item" onClick={choose(onNotifications)}>
+                🔔 Notification settings
+              </button>
+            )}
+            {syncStatus?.warning && (
+              <div className="account-sync-warning" role="status">
+                ⚠ {syncStatus.warning}
+              </div>
+            )}
+            {onEncryption && (
+              <button type="button" role="menuitem" className="account-item" onClick={choose(onEncryption)}>
+                {syncStatus?.lock === 'locked' ? '🔑 Unlock cloud sync' : syncStatus?.lock === 'needs-setup' ? '🔑 Set up encrypted sync' : '🔑 Cloud encryption'}
+              </button>
+            )}
+            {onExportImport && (
+              <button type="button" role="menuitem" className="account-item" onClick={choose(onExportImport)}>
+                🔐 Export / import data
+              </button>
+            )}
+            <button type="button" role="menuitem" className="account-item" onClick={choose(onSignOut)}>
+              {user.provider === 'guest' ? '↪ Sign in with Google' : '↪ Sign out'}
             </button>
-          )}
-          {syncStatus?.warning && (
-            <div className="account-sync-warning" role="status">
-              ⚠ {syncStatus.warning}
-            </div>
-          )}
-          {onEncryption && (
-            <button type="button" role="menuitem" className="account-item" onClick={choose(onEncryption)}>
-              {syncStatus?.lock === 'locked' ? '🔑 Unlock cloud sync' : syncStatus?.lock === 'needs-setup' ? '🔑 Set up encrypted sync' : '🔑 Cloud encryption'}
+            <button type="button" role="menuitem" className="account-item account-item-danger" onClick={choose(onDeleteAccount)}>
+              {user.provider === 'guest' ? '🗑 Delete all data' : '🗑 Delete account'}
             </button>
-          )}
-          {onExportImport && (
-            <button type="button" role="menuitem" className="account-item" onClick={choose(onExportImport)}>
-              🔐 Export / import data
-            </button>
-          )}
-          <button type="button" role="menuitem" className="account-item" onClick={choose(onSignOut)}>
-            {user.provider === 'guest' ? '↪ Sign in with Google' : '↪ Sign out'}
-          </button>
-          <button type="button" role="menuitem" className="account-item account-item-danger" onClick={choose(onDeleteAccount)}>
-            {user.provider === 'guest' ? '🗑 Delete all data' : '🗑 Delete account'}
-          </button>
+          </div>
+          <BootLogPanel />{/* TEMP_BOOT_LOG */}
         </div>
       )}
     </div>
