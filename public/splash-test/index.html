@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <!-- TEMP_SPLASH_TEST: throwaway page to check whether iOS shows apple-touch-startup-image at all.
+         One plain image for 393x852 @3x, no prefers-color-scheme, no manifest. Delete this folder after the test. -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Splash Test" />
+    <meta name="darkreader-lock" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+    <link
+      rel="apple-touch-startup-image"
+      href="/splash-test/teal-1179x2556.png"
+      media="screen and (device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)"
+    />
+    <link rel="apple-touch-startup-image" href="/splash-test/teal-1179x2556.png" />
+    <title>Splash Test</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #ffffff; color: #111; font: 17px/1.45 -apple-system, system-ui, sans-serif; }
+      main { padding: calc(env(safe-area-inset-top) + 32px) 24px 24px; }
+      h1 { font-size: 24px; margin: 0 0 12px; }
+      ol { padding-left: 20px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Splash test</h1>
+      <p>This page is white on purpose. The launch screen being tested is <strong>bright teal</strong>.</p>
+      <ol>
+        <li>In Safari: Share → Add to Home Screen.</li>
+        <li>Open “Splash Test” from the Home Screen.</li>
+        <li>Swipe it closed in the App Switcher, then open it again.</li>
+        <li>While it opens: did you see bright teal, or black, before this white page?</li>
+      </ol>
+      <p>You can delete the icon afterwards; it holds no data.</p>
+    </main>
+  </body>
+</html>

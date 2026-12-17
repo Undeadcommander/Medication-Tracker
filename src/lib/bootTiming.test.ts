@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   _resetBootTimingForTest,
+  _shortUaForTest,
   bootLogCount,
   clearBootLog,
   formatBootLog,
@@ -65,6 +66,18 @@ describe('bootTiming', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     _resetBootTimingForTest();
+  });
+
+  it('reports the real iOS version when Safari 26+ freezes the UA OS version at 18.x', () => {
+    vi.stubGlobal('navigator', {
+      userAgent:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1',
+    });
+    expect(_shortUaForTest()).toBe('iPhone iOS/27.3(ua:18.7) Safari/27.3');
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 Version/18.4 Mobile/15E148 Safari/604.1',
+    });
+    expect(_shortUaForTest()).toBe('iPhone iOS/18.4 Safari/18.4');
   });
 
   it('writes only the small CUR_KEY during a launch, folds once on the next launch, and redacts cross-origin paths', async () => {

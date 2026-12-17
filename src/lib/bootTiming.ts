@@ -187,6 +187,10 @@ function readSeed(): BootSeed {
   return seed && typeof seed === 'object' ? seed : {};
 }
 
+export function _shortUaForTest(): string {
+  return shortUa();
+}
+
 function shortUa(): string {
   if (typeof navigator === 'undefined') return '-';
   const ua = navigator.userAgent || '';
@@ -201,7 +205,10 @@ function shortUa(): string {
   else if (/Android/.test(ua)) parts.push('Android');
   else if (/Windows/.test(ua)) parts.push('Win');
   else if (/Mac OS X/.test(ua)) parts.push('Mac');
-  if (ios) parts.push(`iOS/${ios}`);
+  // Safari 26+ freezes the UA's OS version at 18.x; on iOS, Safari's Version/ matches the real iOS release.
+  const verMajor = ver ? Number.parseInt(ver, 10) : 0;
+  if (ios && verMajor >= 26 && (/iPhone|iPad/.test(ua))) parts.push(`iOS/${ver}(ua:${ios})`);
+  else if (ios) parts.push(`iOS/${ios}`);
   if (ver) parts.push(`Safari/${ver}`);
   if (crios) parts.push(`CriOS/${crios}`);
   if (edg) parts.push(`Edg/${edg}`);
