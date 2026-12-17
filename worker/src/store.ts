@@ -296,6 +296,9 @@ export class PushStore extends DurableObject<Env> {
         at INTEGER NOT NULL
       ) WITHOUT ROWID;
     `);
+    // Leftovers of the retired temporary startup-log endpoint (Dec 2026). Both are no-ops once gone;
+    // this can be deleted after it has run in production.
+    this.sql.exec(`DROP TABLE IF EXISTS temp_boot_logs; DELETE FROM meta WHERE key = 'temp_boot_log_day';`);
   }
 
   // ---------- HTTP (called by the Worker for /api/* after CORS) ----------

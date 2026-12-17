@@ -71,3 +71,22 @@ if (canPreload) {
   }
   mount();
 }
+
+// One-time cleanup of the retired startup-diagnostics keys (removed Dec 2026). Runs after launch so
+// it never delays first paint; safe to delete this block once installs have opened a newer version.
+setTimeout(() => {
+  try {
+    for (const key of [
+      'medtracker.bootLog',
+      'medtracker.bootLog.cur',
+      'medtracker.bootLog.autoSend',
+      'medtracker.bootLog.badge',
+      'medtracker.lastHiddenAt',
+      'medtracker.lastExit',
+    ]) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    /* storage unavailable: nothing to clean */
+  }
+}, 5000);

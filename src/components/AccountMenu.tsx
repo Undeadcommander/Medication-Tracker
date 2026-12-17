@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { initials, type User } from '../lib/auth';
 import { clearCachedAvatar, evictAvatarSwEntry, readCachedAvatar, warmCachedAvatar } from '../lib/avatarCache';
-import { BootLogPanel } from './BootLogPanel'; // TEMP_BOOT_LOG
 import type { SyncStatus } from '../lib/sync';
 
 interface Props {
@@ -198,7 +197,6 @@ export function AccountMenu({ user, syncStatus, onNotifications, onExportImport,
               {user.provider === 'guest' ? '🗑 Delete all data' : '🗑 Delete account'}
             </button>
           </div>
-          <BootLogPanel />{/* TEMP_BOOT_LOG */}
         </div>
       )}
     </div>

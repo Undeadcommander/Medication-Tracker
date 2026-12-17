@@ -1741,4 +1741,20 @@ describe('storage schema', () => {
     await subscribe(id, await makeSubscriber());
     expect((await apiJson('push/reminders', { deviceId: id, reminders: [reminder('m', T0 + 60_000)] })).data).toEqual({ ok: true, count: 1 });
   });
+
+  it('drops the retired startup-log table and its daily counter, keeping other meta rows', async () => {
+    const left = await runInDurableObject(stub(), (instance: PushStore, state) => {
+      const sql = state.storage.sql;
+      sql.exec('CREATE TABLE IF NOT EXISTS temp_boot_logs (id TEXT PRIMARY KEY, at INTEGER NOT NULL, text TEXT NOT NULL) WITHOUT ROWID');
+      sql.exec("INSERT INTO temp_boot_logs VALUES ('x', 1, 'log')");
+      sql.exec("INSERT OR REPLACE INTO meta (key, num, at) VALUES ('temp_boot_log_day', 3, 1), ('keep_me', 1, 1)");
+      instance.ensureSchema();
+      return {
+        table: sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'temp_boot_logs'").one().n,
+        meta: sql.exec<{ key: string }>("SELECT key FROM meta WHERE key IN ('temp_boot_log_day', 'keep_me')").toArray().map((r) => r.key),
+      };
+    });
+    expect(left.table).toBe(0);
+    expect(left.meta).toEqual(['keep_me']);
+  });
 });
