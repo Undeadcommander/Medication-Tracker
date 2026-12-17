@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { crc32, inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { apiOrigin, inlineScriptHashes, MAX_HEADER_LINE, renderHeaders } from './cloudflareHeaders';
 
@@ -82,15 +83,87 @@ describe('public/_headers', () => {
     const rules = parseRules(template);
     const matches = (pattern: string, path: string) =>
       new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`).test(path);
-    const paths = ['/', '/index.html', '/sw.js', '/manifest.webmanifest', '/assets/index-abc.js', '/__/auth/handler', '/icons/icon.svg'];
+    const paths = [
+      '/',
+      '/index.html',
+      '/sw.js',
+      '/manifest.webmanifest',
+      '/assets/index-abc.js',
+      '/splash/splash-1179x2556-dark.png',
+      '/__/auth/handler',
+      '/icons/icon.svg',
+    ];
     for (const path of paths) {
       const setting = rules.filter((r) => matches(r.path, path) && r.lines.some((l) => l.startsWith('Cache-Control:')));
       expect(setting.length, path).toBeLessThanOrEqual(1);
     }
     const immutable = rules.find((r) => r.path === '/assets/*')!;
     expect(immutable.lines).toContain('Cache-Control: public, max-age=31536000, immutable');
+    const splash = rules.find((r) => r.path === '/splash/*')!;
+    expect(splash.lines).toContain('Cache-Control: public, max-age=604800');
     for (const path of ['/', '/index.html', '/sw.js', '/manifest.webmanifest']) {
       expect(rules.find((r) => r.path === path)!.lines, path).toContain('Cache-Control: no-cache');
     }
+  });
+
+  it('every apple-touch-startup-image in index.html matches public/splash 1:1 with exact PNG dimensions and themes', () => {
+    const tags = [...indexHtml.matchAll(/<link\s+rel="apple-touch-startup-image"\s+href="([^"]+)"\s+media="([^"]+)"\s*\/>/g)];
+    expect(tags.length).toBe(22);
+    const referencedFiles = new Set<string>();
+    const themesBySize = new Map<string, Set<string>>();
+    for (const [, href, media] of tags) {
+      const dw = Number(/device-width:\s*(\d+)px/.exec(media)?.[1]);
+      const dh = Number(/device-height:\s*(\d+)px/.exec(media)?.[1]);
+      const dpr = Number(/-webkit-device-pixel-ratio:\s*(\d+)/.exec(media)?.[1]);
+      const scheme = /prefers-color-scheme:\s*(light|dark)/.exec(media)?.[1];
+      expect(scheme).toBeTruthy();
+      const expectedW = dw * dpr;
+      const expectedH = dh * dpr;
+      const expectedFile = `splash-${expectedW}x${expectedH}-${scheme}.png`;
+      expect(href).toBe(`/splash/${expectedFile}`);
+      referencedFiles.add(expectedFile);
+      const sizeKey = `${expectedW}x${expectedH}`;
+      if (!themesBySize.has(sizeKey)) themesBySize.set(sizeKey, new Set());
+      themesBySize.get(sizeKey)!.add(scheme!);
+
+      const filePath = resolve(root, 'public', 'splash', expectedFile);
+      const buf = readFileSync(filePath);
+      // Verify PNG signature, IHDR width/height/format, chunk CRCs, exact EOF at IEND, decodable IDAT, and light vs dark brightness.
+      expect(buf.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+      expect(buf.readUInt32BE(16)).toBe(expectedW);
+      expect(buf.readUInt32BE(20)).toBe(expectedH);
+      expect(buf[24], expectedFile).toBe(8); // 8-bit depth
+      expect(buf[25], expectedFile).toBe(2); // 24-bit RGB
+      expect(buf[28], expectedFile).toBe(0); // non-interlaced
+      const idats: Buffer[] = [];
+      let off = 8;
+      let sawIend = false;
+      while (off < buf.length) {
+        const len = buf.readUInt32BE(off);
+        const typeAndData = buf.subarray(off + 4, off + 8 + len);
+        const type = typeAndData.subarray(0, 4).toString('ascii');
+        const expectedCrc = buf.readUInt32BE(off + 8 + len);
+        expect(crc32(typeAndData) >>> 0, `${expectedFile} ${type} CRC`).toBe(expectedCrc);
+        if (type === 'IDAT') idats.push(buf.subarray(off + 8, off + 8 + len));
+        off += 12 + len;
+        if (type === 'IEND') {
+          sawIend = true;
+          expect(off, `${expectedFile} trailing bytes after IEND`).toBe(buf.length);
+          break;
+        }
+      }
+      expect(sawIend, expectedFile).toBe(true);
+      const raw = inflateSync(Buffer.concat(idats));
+      expect(raw.length, expectedFile).toBe(expectedH * (expectedW * 3 + 1));
+      // Pixel (0, 0) is unfiltered regardless of PNG row filter type (a=b=c=0).
+      const lum = (raw[1]! + raw[2]! + raw[3]!) / 3;
+      if (scheme === 'light') expect(lum, expectedFile).toBeGreaterThan(180);
+      else expect(lum, expectedFile).toBeLessThan(80);
+    }
+    for (const [size, schemes] of themesBySize) {
+      expect([...schemes].sort(), size).toEqual(['dark', 'light']);
+    }
+    const diskFiles = readdirSync(resolve(root, 'public', 'splash')).sort();
+    expect(diskFiles).toEqual([...referencedFiles].sort());
   });
 });

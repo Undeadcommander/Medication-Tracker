@@ -1,4 +1,6 @@
 // TEMP_BOOT_LOG: remove with src/lib/bootTiming.ts after iOS startup diagnosis.
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   _resetBootTimingForTest,
@@ -573,5 +575,299 @@ describe('bootTiming', () => {
     expect(savedHistoryLen).toBeLessThanOrEqual(1500);
     expect(readBootLog().length).toBeGreaterThan(0);
     expect(readBootLog().length).toBeLessThan(100);
+  });
+
+  it('captures Phase 1 boot precision fields (initVp, late resize, colorScheme, rawNav, rafAfterMeds, isolated boot watchdog, full fold timing)', async () => {
+    const store = makeStorage();
+    // Seed a previous CUR_KEY so the 600ms fold runs and logs fold=+Xms:Yms on paint (never polluting events).
+    store.api.setItem('medtracker.bootLog.cur', JSON.stringify({ id: 'prev-boot', at: '2026-12-17T10:00:00Z' }));
+    let now = 200;
+    // Simulate readHistory() JSON.parse taking 35ms (M2: t0 must start BEFORE readHistory).
+    vi.stubGlobal('localStorage', {
+      ...store.api,
+      getItem: (k: string) => {
+        if (k === 'medtracker.bootLog') now += 35;
+        return store.api.getItem(k);
+      },
+    });
+    vi.setSystemTime(new Date('2026-12-17T11:00:00.000Z'));
+
+    let rectCalls = 0;
+    const seed: Record<string, unknown> = {
+      scriptMs: 195,
+      rafMs: 210,
+      timeOrigin: Date.now(),
+      visAtBoot: 'visible',
+      colorScheme: 'dark',
+      initVp: '393x852',
+      initVvH: 852,
+      screenH: 852,
+      dpr: 3,
+      resizeMs: null,
+      resizeVp: '',
+      resizeVvH: null,
+    };
+    const doc = {
+      visibilityState: 'visible',
+      hasFocus: () => true,
+      getElementById: () => makeFakeRoot('app+tiles', 844, () => rectCalls++),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    vi.stubGlobal('window', {
+      innerWidth: 393,
+      innerHeight: 793,
+      __doselyPerf: seed,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('navigator', { onLine: true, userAgent: 'iPhone' });
+    vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
+      setTimeout(() => {
+        now += 16;
+        cb();
+      }, 16);
+      return 1;
+    });
+    vi.stubGlobal('performance', {
+      timeOrigin: Date.now(),
+      now: () => now,
+      getEntriesByType: (t: string) =>
+        t === 'navigation'
+          ? [{ type: 'navigate', workerStart: 0, fetchStart: 12, requestStart: 98, responseStart: 100, responseEnd: 190 }]
+          : [],
+      getEntriesByName: () => [{ startTime: 220 }],
+    });
+
+    _resetBootTimingForTest();
+    noteMainStart();
+    now = 240;
+    noteReactMount();
+
+    // Simulate Dynamic Island resize occurring AFTER module load (re-read by capturePerformanceSnapshot).
+    seed.resizeMs = 265;
+    seed.resizeVp = '393x793';
+    seed.resizeVvH = 793;
+
+    now = 290;
+    noteMedsLoaded(true);
+
+    // Advance past double-rAF (non-layout DOM check on frame 2) and 600ms quiet fold.
+    rectCalls = 0;
+    await vi.advanceTimersByTimeAsync(50);
+    expect(rectCalls).toBe(0); // rafAfterMeds uses snapshotDom(false), never forcing layout!
+
+    // Simulate a 450ms post-meds Firebase stall caught by the isolated boot watchdog (`bw+`).
+    await vi.advanceTimersByTimeAsync(600); // triggers fold + boot watchdog ticks
+    now += 450;
+    await vi.advanceTimersByTimeAsync(200);
+
+    const report = formatBootLog();
+    expect(report).toContain('theme=dark');
+    expect(report).toContain('raw(ws=0,fs=12,rq=98,rs=100)');
+    expect(report).toContain('vp: init=393x852(vvH=852,scrH=852,dpr=3) resize=265ms->393x793(vvH=793)');
+    expect(report).toContain('medsRaf=322ms(+32ms/w:32ms,app+tiles(v=v,f=y))');
+    expect(report).toContain('bw+');
+    // M2 + L3: fold timing includes readHistory() (35ms) and lives on paint:, not in pinned events:.
+    expect(report).toMatch(/fold=\+\d+ms:35ms/);
+    expect(report).not.toContain('fold@+');
+  });
+
+  it('handles slow-launch boot watchdog deadline (M1), hidden boots (L1), stop/timer cleanup, double-rAF cancel, and legacy entries (M3)', async () => {
+    const store = makeStorage();
+    // Seed a legacy entry with none of the Phase 1 fields to verify backward-compatible formatting.
+    store.api.setItem(
+      'medtracker.bootLog',
+      JSON.stringify([{ id: 'legacy-1', at: '2026-12-16T00:00:00Z', build: 'fdb6bab', navType: 'navigate' }]),
+    );
+    vi.stubGlobal('localStorage', store.api);
+    let wall = Date.parse('2026-12-17T13:00:00.000Z');
+    vi.setSystemTime(wall);
+    let now = 100;
+
+    const docListeners = new Map<string, (e?: unknown) => void>();
+    const winListeners = new Map<string, (e?: unknown) => void>();
+    const rafQueue: Array<() => void> = [];
+    const doc = {
+      visibilityState: 'hidden',
+      hasFocus: () => true,
+      getElementById: () => makeFakeRoot('app+tiles'),
+      addEventListener: (ev: string, fn: (e?: unknown) => void) => docListeners.set(ev, fn),
+      removeEventListener() {},
+    };
+    vi.stubGlobal('window', {
+      innerWidth: 393,
+      innerHeight: 852,
+      __doselyPerf: { scriptMs: 50, timeOrigin: wall, visAtBoot: 'hidden' },
+      addEventListener: (ev: string, fn: (e?: unknown) => void) => winListeners.set(ev, fn),
+      removeEventListener() {},
+    });
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('navigator', { onLine: true, userAgent: 'iPhone' });
+    vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal('performance', {
+      timeOrigin: wall,
+      now: () => now,
+      getEntriesByType: () => [],
+      getEntriesByName: () => [],
+    });
+
+    _resetBootTimingForTest();
+    noteMainStart();
+    now = 1000;
+    noteReactMount();
+    // Hidden boot: watchdog must NOT start while hidden, and noteMedsLoaded while hidden records medsRaf=-(hidden) (L1).
+    await vi.advanceTimersByTimeAsync(700);
+    const bootWhileHidden = formatBootLog().split('\n\n')[0]!;
+    expect(bootWhileHidden).not.toContain('bw+');
+    // No candidates in CUR_KEY and fast fold (0ms): no fold= noise.
+    expect(bootWhileHidden).not.toContain('fold=');
+
+    // Verify legacy entry formats cleanly without new fields.
+    const legacyBlock = formatBootLog().split('\n\n')[1]!;
+    expect(legacyBlock).toContain('#1 2026-12-16T00:00:00Z');
+    expect(legacyBlock).not.toContain('theme=');
+    expect(legacyBlock).not.toContain('raw(');
+    expect(legacyBlock).not.toContain('vp:');
+    expect(legacyBlock).not.toContain('medsRaf=');
+    expect(legacyBlock).not.toContain('fold=');
+
+    // First reveal on hidden boot starts watchdog ONCE (across vis + focus + pageshow) and keeps ticking until meds arrive (M1).
+    doc.visibilityState = 'visible';
+    docListeners.get('visibilitychange')?.();
+    winListeners.get('focus')?.();
+    winListeners.get('pageshow')?.({ persisted: false });
+    expect(readBootLog().filter((e) => e.id !== 'legacy-1')).toHaveLength(1);
+
+    // M1: slow launch where mount=1000ms and meds arrive at 4500ms (past mount+3s=4000ms!).
+    // Watchdog MUST still be alive after 4000ms and catch a post-meds stall at 5200ms!
+    for (let i = 0; i < 35; i++) {
+      now += 100;
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(now).toBe(4500);
+    noteMedsLoaded(false); // schedules frame 1 of double-rAF
+    expect(rafQueue).toHaveLength(1);
+
+    // Inject a 300ms post-meds stall at 5200ms (within meds+2s=6500ms <= 8000ms).
+    for (let i = 0; i < 7; i++) {
+      now += 100;
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    now += 300;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(formatBootLog()).toContain('bw+');
+
+    // Run frame 1 of double-rAF, then switch to a real RESUME entry before frame 2 -> old boot entry must NOT get medsRaf!
+    rafQueue.shift()?.();
+    expect(rafQueue).toHaveLength(1);
+    doc.visibilityState = 'hidden';
+    docListeners.get('visibilitychange')?.();
+    doc.visibilityState = 'visible';
+    docListeners.get('visibilitychange')?.();
+    rafQueue.shift()?.(); // frame 2 fires AFTER current switched to RESUME
+    const bootEntry = readBootLog().find((e) => e.kind === 'boot' && e.id !== 'legacy-1');
+    expect(bootEntry?.rafAfterMedsMs).toBeNull();
+
+    // Privacy clearBootLog() cancels all timers (0 leaked timers!).
+    clearBootLog();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Hidden noteMedsLoaded directly sets medsRaf=-(hidden) without scheduling rAF (L1).
+    _resetBootTimingForTest();
+    rafQueue.length = 0;
+    doc.visibilityState = 'hidden';
+    noteMainStart();
+    noteReactMount();
+    noteMedsLoaded(true);
+    expect(rafQueue).toHaveLength(0);
+    expect(formatBootLog()).toContain('medsRaf=-(hidden)');
+    clearBootLog({ keepLogging: true });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('index.html inline TEMP_BOOT_LOG IIFE detaches resize listeners on first resize or 5s cutoff with zero leaked globals', () => {
+    const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    const match = html.match(/\/\/ TEMP_BOOT_LOG:[\s\S]*?\}\)\(\);\s*\} catch \(e\) \{\}/);
+    expect(match).not.toBeNull();
+    const snippet = match![0];
+
+    const runSnippet = (triggerResizeAtMs: number | null) => {
+      let now = 15;
+      const winListeners = new Map<string, Set<() => void>>();
+      const vvListeners = new Map<string, Set<() => void>>();
+      const vv = {
+        height: 852,
+        addEventListener: (ev: string, fn: () => void) => {
+          if (!vvListeners.has(ev)) vvListeners.set(ev, new Set());
+          vvListeners.get(ev)!.add(fn);
+        },
+        removeEventListener: (ev: string, fn: () => void) => vvListeners.get(ev)?.delete(fn),
+      };
+      const fakeWin: Record<string, unknown> = {
+        innerWidth: 393,
+        innerHeight: 852,
+        visualViewport: vv,
+        matchMedia: (q: string) => ({ matches: q.includes('dark') }),
+        addEventListener: (ev: string, fn: () => void) => {
+          if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+          winListeners.get(ev)!.add(fn);
+        },
+        removeEventListener: (ev: string, fn: () => void) => winListeners.get(ev)?.delete(fn),
+      };
+      const fakeDoc = { visibilityState: 'visible' };
+      const fakePerf = { timeOrigin: 1_700_000_000_000, now: () => now };
+      const fakeStorage = { getItem: () => null };
+      const runner = new Function(
+        'window',
+        'document',
+        'performance',
+        'localStorage',
+        'screen',
+        'devicePixelRatio',
+        'requestAnimationFrame',
+        'setTimeout',
+        'clearTimeout',
+        snippet,
+      );
+      runner(fakeWin, fakeDoc, fakePerf, fakeStorage, { height: 852 }, 3, undefined, setTimeout, clearTimeout);
+
+      // Zero leaked globals on fakeWin beyond __doselyPerf (L4).
+      expect(Object.keys(fakeWin)).not.toContain('perfSeed');
+      expect(Object.keys(fakeWin)).not.toContain('detachResize');
+      expect(winListeners.get('resize')?.size).toBe(1);
+      expect(vvListeners.get('resize')?.size).toBe(1);
+
+      if (triggerResizeAtMs !== null) {
+        now = triggerResizeAtMs;
+        fakeWin.innerHeight = 793;
+        vv.height = 793;
+        for (const fn of [...(winListeners.get('resize') ?? [])]) fn();
+        // Both listeners detached immediately after first resize!
+        expect(winListeners.get('resize')?.size).toBe(0);
+        expect(vvListeners.get('resize')?.size).toBe(0);
+      } else {
+        vi.advanceTimersByTime(5000);
+        // Both listeners detached at 5s cutoff when no resize occurred!
+        expect(winListeners.get('resize')?.size).toBe(0);
+        expect(vvListeners.get('resize')?.size).toBe(0);
+      }
+      return fakeWin.__doselyPerf as Record<string, unknown>;
+    };
+
+    const withResize = runSnippet(265);
+    expect(withResize.colorScheme).toBe('dark');
+    expect(withResize.initVp).toBe('393x852');
+    expect(withResize.resizeMs).toBe(265);
+    expect(withResize.resizeVp).toBe('393x793');
+    expect(withResize.resizeVvH).toBe(793);
+
+    const withoutResize = runSnippet(null);
+    expect(withoutResize.initVp).toBe('393x852');
+    expect(withoutResize.resizeMs).toBeNull();
   });
 });

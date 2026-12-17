@@ -22,6 +22,9 @@ const MAX_STALLS = 6;
 const MAX_RESOURCES = 12;
 const RESUME_COALESCE_MS = 1500;
 const RESUME_PROBE_MS = 4000;
+const BOOT_WATCHDOG_MIN_MS = 3000;
+const BOOT_WATCHDOG_POST_MEDS_MS = 2000;
+const BOOT_WATCHDOG_MAX_MS = 8000;
 const HEARTBEAT_MS = 2000;
 const THAW_THRESHOLD_MS = 5000;
 const BLUR_RESUME_MIN_MS = 10_000;
@@ -34,6 +37,21 @@ interface BootSeed {
   lastHiddenAt?: number;
   lastExit?: string;
   visAtBoot?: string;
+  colorScheme?: string;
+  initVp?: string;
+  initVvH?: number | null;
+  screenH?: number | null;
+  dpr?: number | null;
+  resizeMs?: number | null;
+  resizeVp?: string;
+  resizeVvH?: number | null;
+}
+
+interface RawNavTimes {
+  ws: number | null;
+  fs: number | null;
+  rq: number | null;
+  rs: number | null;
 }
 
 interface WarmHandles {
@@ -73,6 +91,15 @@ export interface BootEntry {
   displayMode: string;
   online: boolean;
   visAtBoot: string;
+  colorScheme?: string;
+  initVp?: string;
+  initVvH?: number | null;
+  screenH?: number | null;
+  dpr?: number | null;
+  resizeMs?: number | null;
+  resizeVp?: string;
+  resizeVvH?: number | null;
+  rawNav?: RawNavTimes | null;
   ua: string;
   provider: string;
   e2ee: string;
@@ -108,6 +135,11 @@ export interface BootEntry {
   mountMs: number | null;
   medsMs: number | null;
   hydrated: boolean | null;
+  rafAfterMedsMs?: number | null;
+  rafAfterMedsDeltaMs?: number | null;
+  rafAfterMedsWallMs?: number | null;
+  medsPaintDom?: string;
+  foldInfo?: string;
   t0TickMs?: number | null;
   raf1Ms?: number | null;
   raf1WallMs?: number | null;
@@ -254,6 +286,15 @@ function makeBootEntry(): BootEntry {
     displayMode: mode,
     online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
     visAtBoot: seed.visAtBoot || (typeof document !== 'undefined' ? document.visibilityState : ''),
+    colorScheme: seed.colorScheme || '',
+    initVp: seed.initVp || '',
+    initVvH: typeof seed.initVvH === 'number' ? seed.initVvH : null,
+    screenH: typeof seed.screenH === 'number' ? seed.screenH : null,
+    dpr: typeof seed.dpr === 'number' ? seed.dpr : null,
+    resizeMs: typeof seed.resizeMs === 'number' ? seed.resizeMs : null,
+    resizeVp: seed.resizeVp || '',
+    resizeVvH: typeof seed.resizeVvH === 'number' ? seed.resizeVvH : null,
+    rawNav: null,
     ua: shortUa(),
     provider: sess.provider,
     e2ee: sess.e2ee,
@@ -288,6 +329,11 @@ function makeBootEntry(): BootEntry {
     mountMs: null,
     medsMs: null,
     hydrated: null,
+    rafAfterMedsMs: null,
+    rafAfterMedsDeltaMs: null,
+    rafAfterMedsWallMs: null,
+    medsPaintDom: '',
+    foldInfo: '',
     maxStallMs: 0,
     stalls: [],
     dom: [],
@@ -393,8 +439,12 @@ let listenersAttached = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let flushDueAt = 0;
 let foldTimer: ReturnType<typeof setTimeout> | null = null;
+let postBootTimer: ReturnType<typeof setTimeout> | null = null;
+let t0TickTimer: ReturnType<typeof setTimeout> | null = null;
 let notifyTimer: ReturnType<typeof setTimeout> | null = null;
 let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let bootWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let bootWatchdogStarted = false;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let lastBeatWall = 0;
 let lastBeatMono = 0;
@@ -507,10 +557,22 @@ function capturePerformanceSnapshot(): void {
   }
   const seed = readSeed();
   if (current.rafMs === null && typeof seed.rafMs === 'number') current.rafMs = seed.rafMs;
+  if ((current.resizeMs === null || current.resizeMs === undefined) && typeof seed.resizeMs === 'number') {
+    current.resizeMs = seed.resizeMs;
+    current.resizeVp = seed.resizeVp || '';
+    current.resizeVvH = typeof seed.resizeVvH === 'number' ? seed.resizeVvH : null;
+  }
   if (typeof performance === 'undefined') return;
   try {
     const nav = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
     if (nav) {
+      const numOrNull = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
+      current.rawNav = {
+        ws: numOrNull(nav.workerStart),
+        fs: numOrNull(nav.fetchStart),
+        rq: numOrNull(nav.requestStart),
+        rs: numOrNull(nav.responseStart),
+      };
       current.navType = nav.type || '-';
       current.redirects = nav.redirectCount || 0;
       current.proto = nav.nextHopProtocol || '-';
@@ -600,6 +662,9 @@ function foldIntoHistory(): void {
   if (!needPrevFold && toFold.length === 0) return;
   foldedPrevious = true;
   try {
+    // Time the entire fold (including readHistory() JSON.parse of up to 350 KB) so our own
+    // diagnostic I/O is never mistaken for an app stall inside the boot watchdog.
+    const t0 = nowMs();
     const history = readHistory();
     const candidates: BootEntry[] = [];
     if (needPrevFold) {
@@ -620,6 +685,11 @@ function foldIntoHistory(): void {
     } else {
       const withoutCur = hasActiveEntry ? history.filter((e) => e.id !== current.id).length : history.length;
       cachedCount = Math.min(MAX_ENTRIES, withoutCur + (hasActiveEntry ? 1 : 0));
+    }
+    const dur = Math.max(0, nowMs() - t0);
+    if (hasActiveEntry && !cleared && current.kind === 'boot' && (candidates.length > 0 || dur >= 20)) {
+      current.foldInfo = `+${Math.max(0, t0 - entryPerfOrigin)}ms:${dur}ms`;
+      dirty = true;
     }
   } catch {
     /* storage unavailable */
@@ -713,10 +783,23 @@ function recordDomSnapshot(target: BootEntry, tag: string, measureLayout = true)
 function recordStall(target: BootEntry, relMs: number, durMs: number, prefix = ''): void {
   const rounded = Math.round(durMs);
   if (rounded < 50) return;
+  const rel = Math.max(0, Math.round(relMs));
   target.maxStallMs = Math.max(target.maxStallMs ?? 0, rounded);
   if (!target.stalls) target.stalls = [];
+  // Deduplicate overlapping detectors (e.g. Chromium `lt` + `bw` reporting the same stall within ±150ms)
+  // so one stall doesn't consume two of the 6 MAX_STALLS slots.
+  const entryStr = `${prefix}+${rel}ms:${rounded}ms`;
+  if (target.stalls.length > 0) {
+    const lastIdx = target.stalls.length - 1;
+    const m = /\+(\d+)ms:(\d+)ms$/.exec(target.stalls[lastIdx]);
+    if (m && Math.abs(Number(m[1]) - rel) <= 150) {
+      if (rounded > Number(m[2])) target.stalls[lastIdx] = entryStr;
+      dirty = true;
+      return;
+    }
+  }
   if (target.stalls.length < MAX_STALLS) {
-    target.stalls.push(`${prefix}+${Math.max(0, Math.round(relMs))}ms:${rounded}ms`);
+    target.stalls.push(entryStr);
   }
   dirty = true;
 }
@@ -727,6 +810,54 @@ function stopWatchdog(): void {
     clearTimeout(watchdogTimer);
     watchdogTimer = null;
   }
+}
+
+function stopBootWatchdog(): void {
+  if (bootWatchdogTimer !== null) {
+    clearTimeout(bootWatchdogTimer);
+    bootWatchdogTimer = null;
+  }
+}
+
+/**
+ * Isolated boot stall watchdog (zero shared state with resume `startStallWatchdog`, zero DOM/layout
+ * snapshots). Runs 100ms ticks from React mount until max(mount+3s, meds+2s) capped at 8s from boot.
+ * While `medsMs` is still null (slow launch), keeps ticking up to the 8s cap so post-meds stalls are never missed.
+ */
+function startBootWatchdog(target: BootEntry): void {
+  if (cleared || bootWatchdogStarted || current !== target || target.kind !== 'boot') return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  bootWatchdogStarted = true;
+  stopBootWatchdog();
+  let lastPerf = nowMs();
+  let lastWall = Date.now();
+  const startWall = lastWall;
+  const scheduleNext = () => {
+    bootWatchdogTimer = setTimeout(tick, 100);
+    (bootWatchdogTimer as unknown as { unref?: () => void }).unref?.();
+  };
+  const tick = () => {
+    bootWatchdogTimer = null;
+    if (cleared || current !== target || target.kind !== 'boot') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const p = nowMs();
+    const w = Date.now();
+    const excess = Math.max(p - lastPerf, w - lastWall) - 100;
+    if (excess >= 80) recordStall(target, Math.max(0, lastPerf - entryPerfOrigin), excess, 'bw');
+    lastPerf = p;
+    lastWall = w;
+    const deadline =
+      target.medsMs === null
+        ? BOOT_WATCHDOG_MAX_MS
+        : Math.min(BOOT_WATCHDOG_MAX_MS, Math.max((target.mountMs ?? 0) + BOOT_WATCHDOG_MIN_MS, target.medsMs + BOOT_WATCHDOG_POST_MEDS_MS));
+    const progressed = Math.max(p, (target.mountMs ?? 0) + Math.max(0, w - startWall));
+    if (progressed < deadline) {
+      scheduleNext();
+    } else if (dirty) {
+      scheduleSave(200);
+    }
+  };
+  scheduleNext();
 }
 
 /**
@@ -926,6 +1057,7 @@ function startHeartbeat(): void {
 function persistHidden(reason: string): void {
   stopHeartbeat();
   stopWatchdog();
+  stopBootWatchdog();
   activeResumePerf = null;
   blurAt = 0;
   if (cleared) return;
@@ -983,10 +1115,12 @@ function startResume(trigger: string, overrideGap?: { wallGapMs: number; monoGap
   // keep the active cold-boot entry intact instead of splitting it into a fake resume.
   if (!overrideGap && hiddenAt === 0 && blurAt === 0 && hasActiveEntry && current.kind === 'boot') {
     pushEvent(`first-${trigger}@+${Math.max(0, perf0 - entryPerfOrigin)}ms`);
+    if (current.mountMs !== null && !bootWatchdogStarted) startBootWatchdog(current);
     startHeartbeat();
     return;
   }
 
+  stopBootWatchdog();
   let bgGapSec: number | null = null;
   let bgMonoSec: number | null = null;
   let prevHide = hiddenReason;
@@ -1042,7 +1176,9 @@ function startResume(trigger: string, overrideGap?: { wallGapMs: number; monoGap
   recordDomSnapshot(entry, 't0', false);
 
   // Measure macrotask lag (detects synchronous visibilitychange/focus handlers or microtask storms).
-  setTimeout(() => {
+  if (t0TickTimer !== null) clearTimeout(t0TickTimer);
+  t0TickTimer = setTimeout(() => {
+    t0TickTimer = null;
     if (cleared || seq !== resumeSeq || current !== entry) return;
     entry.t0TickMs = Math.max(0, nowMs() - perf0);
     dirty = true;
@@ -1244,7 +1380,8 @@ function attachLifecycleListeners(): void {
     pushError('rej', reason instanceof Error ? reason.message : String(reason ?? 'rejected'));
   });
   // Consolidated post-boot save + SW/cache probe (also covers cases where load already fired).
-  setTimeout(() => {
+  postBootTimer = setTimeout(() => {
+    postBootTimer = null;
     if (cleared || current !== bootEntry) return;
     if (!bootEntry.dom || !bootEntry.dom.some((d) => d.startsWith('2s='))) recordDomSnapshot(bootEntry, '2s', true);
     if (!swProbeStarted) {
@@ -1301,6 +1438,7 @@ export function noteReactMount(): void {
       current.mountMs = nowMs();
       recordDomSnapshot(current, 'mount', true);
       dirty = true;
+      if (listenersAttached) startBootWatchdog(current);
     }
   } catch {
     /* ignore */
@@ -1312,9 +1450,31 @@ export function noteMedsLoaded(hydrated: boolean): void {
     if (current.kind === 'boot') {
       if (current.hydrated === null) current.hydrated = hydrated;
       if (current.medsMs === null) {
-        current.medsMs = nowMs();
-        recordDomSnapshot(current, 'meds', true);
+        const target = current;
+        const medsPerf = nowMs();
+        const medsWall = Date.now();
+        const hiddenNow = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        target.medsMs = medsPerf;
+        recordDomSnapshot(target, 'meds', true);
         dirty = true;
+        // Skip double-rAF while page is hidden (WebKit pauses rAF until reveal, which would look like a huge fake paint delay).
+        if (hiddenNow) {
+          target.medsPaintDom = 'hidden';
+        } else if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (cleared || current !== target) return;
+            requestAnimationFrame(() => {
+              if (cleared || current !== target) return;
+              const p = nowMs();
+              target.rafAfterMedsMs = p;
+              target.rafAfterMedsDeltaMs = Math.max(0, p - medsPerf);
+              target.rafAfterMedsWallMs = Math.max(0, Date.now() - medsWall);
+              target.medsPaintDom = snapshotDom(false);
+              dirty = true;
+              if (listenersAttached) scheduleSave(400);
+            });
+          });
+        }
         // Ensure slow launches (>2s) still persist medsMs promptly into the small CUR_KEY.
         if (listenersAttached) scheduleSave(400);
       }
@@ -1346,6 +1506,7 @@ export function clearBootLog(opts?: { keepLogging?: boolean }): void {
   current.provider = 'none';
   current.e2ee = '-';
   stopWatchdog();
+  stopBootWatchdog();
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -1354,6 +1515,14 @@ export function clearBootLog(opts?: { keepLogging?: boolean }): void {
   if (foldTimer !== null) {
     clearTimeout(foldTimer);
     foldTimer = null;
+  }
+  if (postBootTimer !== null) {
+    clearTimeout(postBootTimer);
+    postBootTimer = null;
+  }
+  if (t0TickTimer !== null) {
+    clearTimeout(t0TickTimer);
+    t0TickTimer = null;
   }
   if (cleared) stopHeartbeat();
   try {
@@ -1392,13 +1561,34 @@ function formatEntry(e: BootEntry, index: number, total: number): string {
       typeof e.maxStallMs === 'number' && e.maxStallMs > 0
         ? ` maxStall=${e.maxStallMs}ms${Array.isArray(e.stalls) && e.stalls.length ? `[${e.stalls.join(',')}]` : ''}`
         : '';
+    const foldPart = e.foldInfo ? ` fold=${e.foldInfo}` : '';
+    const themePart = e.colorScheme ? ` theme=${e.colorScheme}` : '';
+    const rawPart =
+      e.rawNav && typeof e.rawNav === 'object'
+        ? ` raw(ws=${e.rawNav.ws ?? '-'},fs=${e.rawNav.fs ?? '-'},rq=${e.rawNav.rq ?? '-'},rs=${e.rawNav.rs ?? '-'})`
+        : '';
+    const medsRafPart =
+      typeof e.rafAfterMedsMs === 'number'
+        ? ` medsRaf=${e.rafAfterMedsMs}ms(+${e.rafAfterMedsDeltaMs ?? '-'}ms/w:${fmtMs(e.rafAfterMedsWallMs)},${e.medsPaintDom || '-'})`
+        : e.medsPaintDom === 'hidden'
+          ? ' medsRaf=-(hidden)'
+          : '';
     lines.push(
-      `  env: online=${e.online ? 'y' : 'n'} vis=${e.visAtBoot || '-'} acct=${e.provider || '-'}(e2ee:${e.e2ee || '-'}) bg=${typeof e.bgGapSec === 'number' ? `${e.bgGapSec}s` : 'fresh'} prevExit=${e.prevExit || '-'}`,
-      `  nav(${e.navType || '-'}, redir=${e.redirects ?? 0}): proto=${e.proto || '-'} xfer=${fmtBytes(e.xfer)} enc=${fmtBytes(e.encBytes)} dec=${fmtBytes(e.decBytes)}`,
+      `  env: online=${e.online ? 'y' : 'n'} vis=${e.visAtBoot || '-'}${themePart} acct=${e.provider || '-'}(e2ee:${e.e2ee || '-'}) bg=${typeof e.bgGapSec === 'number' ? `${e.bgGapSec}s` : 'fresh'} prevExit=${e.prevExit || '-'}`,
+      `  nav(${e.navType || '-'}, redir=${e.redirects ?? 0}): proto=${e.proto || '-'} xfer=${fmtBytes(e.xfer)} enc=${fmtBytes(e.encBytes)} dec=${fmtBytes(e.decBytes)}${rawPart}`,
       `  net: swBoot=${fmtMs(e.swBoot)} dns=${fmtMs(e.dns)} tcp=${fmtMs(e.tcp)} tls=${fmtMs(e.tls)} swWait=${fmtMs(e.swWait)} ttfb=${fmtMs(e.ttfb)} dl=${fmtMs(e.htmlDl)} respEnd=${fmtMs(e.respEnd)} dom=${fmtMs(e.domInt)} dcl=${fmtMs(e.dcl)} load=${fmtMs(e.loadEnd)}`,
-      `  paint: fcp=${fmtMs(e.fcpMs)} raf=${fmtMs(e.rafMs)} script=${fmtMs(e.scriptMs)} entry=${fmtMs(e.entryMs)}${stallTail}`,
-      `  load: warmData=${fmtMs(e.warmDataMs)} warmKeys=${fmtMs(e.warmKeysMs)} keys=${fmtMs(e.keysMs)} preload=${fmtMs(e.preloadEndMs)}${e.preloadTimedOut ? '(TIMEOUT)' : ''} mount=${fmtMs(e.mountMs)} meds=${fmtMs(e.medsMs)} hydrated=${e.hydrated === null || e.hydrated === undefined ? '-' : e.hydrated ? 'y' : 'n'}`,
+      `  paint: fcp=${fmtMs(e.fcpMs)} raf=${fmtMs(e.rafMs)} script=${fmtMs(e.scriptMs)} entry=${fmtMs(e.entryMs)}${stallTail}${foldPart}`,
+      `  load: warmData=${fmtMs(e.warmDataMs)} warmKeys=${fmtMs(e.warmKeysMs)} keys=${fmtMs(e.keysMs)} preload=${fmtMs(e.preloadEndMs)}${e.preloadTimedOut ? '(TIMEOUT)' : ''} mount=${fmtMs(e.mountMs)} meds=${fmtMs(e.medsMs)} hydrated=${e.hydrated === null || e.hydrated === undefined ? '-' : e.hydrated ? 'y' : 'n'}${medsRafPart}`,
     );
+    if (e.initVp || typeof e.resizeMs === 'number') {
+      const resStr =
+        typeof e.resizeMs === 'number'
+          ? `${e.resizeMs}ms->${e.resizeVp || '-'}(vvH=${e.resizeVvH ?? '-'})`
+          : 'none';
+      lines.push(
+        `  vp: init=${e.initVp || '-'}(vvH=${e.initVvH ?? '-'},scrH=${e.screenH ?? '-'},dpr=${e.dpr ?? '-'}) resize=${resStr}`,
+      );
+    }
   }
   if (Array.isArray(e.dom) && e.dom.length) {
     lines.push(`  dom: ${e.dom.join(' ')}`);
@@ -1457,12 +1647,18 @@ export function formatBootLog(): string {
 export function _resetBootTimingForTest(): void {
   stopHeartbeat();
   stopWatchdog();
+  stopBootWatchdog();
+  bootWatchdogStarted = false;
   if (flushTimer !== null) clearTimeout(flushTimer);
   if (foldTimer !== null) clearTimeout(foldTimer);
+  if (postBootTimer !== null) clearTimeout(postBootTimer);
+  if (t0TickTimer !== null) clearTimeout(t0TickTimer);
   if (notifyTimer !== null) clearTimeout(notifyTimer);
   flushTimer = null;
   flushDueAt = 0;
   foldTimer = null;
+  postBootTimer = null;
+  t0TickTimer = null;
   notifyTimer = null;
   hiddenAt = 0;
   hiddenMono = 0;
