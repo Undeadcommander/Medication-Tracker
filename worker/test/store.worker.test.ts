@@ -1742,3 +1742,69 @@ describe('storage schema', () => {
     expect((await apiJson('push/reminders', { deviceId: id, reminders: [reminder('m', T0 + 60_000)] })).data).toEqual({ ok: true, count: 1 });
   });
 });
+
+// TEMP_BOOT_LOG: temporary tests for /api/debug/boot-log.
+describe('TEMP_BOOT_LOG /api/debug/boot-log', () => {
+  const SECRET = 'test-boot-log-secret-key-2026-32bytes-minimum';
+  const enabledEnv = () => ({ ...env, TEMP_BOOT_LOG_READ_KEY: SECRET });
+  const req = (method: string, path = '/api/debug/boot-log', body?: unknown, headers: Record<string, string> = {}) =>
+    worker.fetch(
+      new Request(`${BASE.replace(/\/api$/, '')}${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+      enabledEnv(),
+    );
+
+  it('returns 404 when TEMP_BOOT_LOG_READ_KEY is unset or shorter than 32 chars', async () => {
+    expect((await api('debug/boot-log', { id: 'boot-1', text: 'hello' })).status).toBe(404);
+    expect((await api('debug/boot-log', undefined, { headers: { Authorization: `Bearer ${SECRET}` } })).status).toBe(404);
+    const shortRes = await worker.fetch(
+      new Request(`${BASE.replace(/\/api$/, '')}/api/debug/boot-log`, {
+        method: 'GET',
+        headers: { Authorization: 'Bearer short-key' },
+      }),
+      { ...env, TEMP_BOOT_LOG_READ_KEY: 'short-key' },
+    );
+    expect(shortRes.status).toBe(404);
+  });
+
+  it('requires allowed Origin on POST and valid Bearer token on GET/DELETE', async () => {
+    expect((await req('POST', '/api/debug/boot-log', { id: 'b1', text: 'x' })).status).toBe(403);
+    expect((await req('POST', '/api/debug/boot-log', { id: 'b1', text: 'x' }, { Origin: 'https://evil.example' })).status).toBe(403);
+    expect((await req('GET')).status).toBe(401);
+    expect((await req('GET', '/api/debug/boot-log', undefined, { Authorization: 'Bearer wrong' })).status).toBe(401);
+    expect((await req('DELETE', '/api/debug/boot-log', undefined, { Authorization: 'Bearer wrong' })).status).toBe(401);
+  });
+
+  it('upserts by id, ignores forged client timestamps, strips ANSI controls, and clears on DELETE', async () => {
+    expect((await req('POST', '/api/debug/boot-log', { id: 'bad id!', text: 'x' }, { Origin: ORIGIN })).status).toBe(400);
+    expect((await req('POST', '/api/debug/boot-log', { id: 'b1', text: '' }, { Origin: ORIGIN })).status).toBe(400);
+    // Forged far-future `at` must not pin entry above later real entries (M1).
+    expect((await req('POST', '/api/debug/boot-log', { id: 'b1', at: 9e15, text: 'first\u001b[31m-ansi' }, { Origin: ORIGIN })).status).toBe(200);
+    setNow(T0 + 100);
+    expect((await req('POST', '/api/debug/boot-log', { id: 'b1', text: 'first-updated\u001b[0m' }, { Origin: ORIGIN })).status).toBe(200);
+    setNow(T0 + 500);
+    expect((await req('POST', '/api/debug/boot-log', { id: 'b2', text: 'second\n\tindented' }, { Origin: ORIGIN })).status).toBe(200);
+
+    const got = await req('GET', '/api/debug/boot-log?limit=10', undefined, { Authorization: `Bearer ${SECRET}` });
+    expect(got.status).toBe(200);
+    const data = (await got.json()) as { count: number; entries: Array<{ id: string; at: number; text: string }> };
+    expect(data.count).toBe(2);
+    expect(data.entries.map((e) => [e.id, e.text])).toEqual([
+      ['b2', 'second\n\tindented'],
+      ['b1', 'first-updated[0m'],
+    ]);
+    expect(data.entries[0]!.at).toBe(T0 + 500);
+    expect(data.entries[1]!.at).toBe(T0 + 100);
+
+    const txt = await req('GET', '/api/debug/boot-log?format=text', undefined, { Authorization: `Bearer ${SECRET}` });
+    expect(txt.status).toBe(200);
+    expect(await txt.text()).toBe('second\n\tindented\n\nfirst-updated[0m');
+
+    expect((await req('DELETE', '/api/debug/boot-log', undefined, { Authorization: `Bearer ${SECRET}` })).status).toBe(200);
+    const after = (await (await req('GET', '/api/debug/boot-log', undefined, { Authorization: `Bearer ${SECRET}` })).json()) as { count: number };
+    expect(after.count).toBe(0);
+  });
+});

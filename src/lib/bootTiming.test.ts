@@ -7,6 +7,9 @@ import {
   bootLogCount,
   clearBootLog,
   formatBootLog,
+  getBootBadgeState,
+  isBootLogAutoSendEnabled,
+  isBootLogBadgeEnabled,
   noteKeysLoaded,
   noteMainStart,
   noteMedsLoaded,
@@ -15,6 +18,8 @@ import {
   noteRuntimeEvent,
   onBootLogUpdate,
   readBootLog,
+  setBootLogAutoSendEnabled,
+  setBootLogBadgeEnabled,
 } from './bootTiming';
 
 function makeStorage() {
@@ -295,12 +300,29 @@ describe('bootTiming', () => {
         })),
       },
     });
+    let rafNextId = 1;
+    let rafTimer: ReturnType<typeof setTimeout> | null = null;
+    const rafPending = new Map<number, () => void>();
     vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
-      setTimeout(() => {
-        now += 16;
-        cb();
-      }, 16);
-      return 1;
+      const id = rafNextId++;
+      rafPending.set(id, cb);
+      if (rafTimer === null) {
+        rafTimer = setTimeout(() => {
+          rafTimer = null;
+          now += 16;
+          const batch = [...rafPending.values()];
+          rafPending.clear();
+          for (const fn of batch) fn();
+        }, 16);
+      }
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      rafPending.delete(id);
+      if (rafPending.size === 0 && rafTimer !== null) {
+        clearTimeout(rafTimer);
+        rafTimer = null;
+      }
     });
     vi.stubGlobal('performance', {
       timeOrigin: Date.now(),
@@ -623,12 +645,29 @@ describe('bootTiming', () => {
     });
     vi.stubGlobal('document', doc);
     vi.stubGlobal('navigator', { onLine: true, userAgent: 'iPhone' });
+    let rafNextId = 1;
+    let rafTimer: ReturnType<typeof setTimeout> | null = null;
+    const rafPending = new Map<number, () => void>();
     vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
-      setTimeout(() => {
-        now += 16;
-        cb();
-      }, 16);
-      return 1;
+      const id = rafNextId++;
+      rafPending.set(id, cb);
+      if (rafTimer === null) {
+        rafTimer = setTimeout(() => {
+          rafTimer = null;
+          now += 16;
+          const batch = [...rafPending.values()];
+          rafPending.clear();
+          for (const fn of batch) fn();
+        }, 16);
+      }
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      rafPending.delete(id);
+      if (rafPending.size === 0 && rafTimer !== null) {
+        clearTimeout(rafTimer);
+        rafTimer = null;
+      }
     });
     vi.stubGlobal('performance', {
       timeOrigin: Date.now(),
@@ -750,8 +789,9 @@ describe('bootTiming', () => {
       await vi.advanceTimersByTimeAsync(100);
     }
     expect(now).toBe(4500);
+    const preMedsRafLen = rafQueue.length;
     noteMedsLoaded(false); // schedules frame 1 of double-rAF
-    expect(rafQueue).toHaveLength(1);
+    expect(rafQueue.length).toBe(preMedsRafLen + 1);
 
     // Inject a 300ms post-meds stall at 5200ms (within meds+2s=6500ms <= 8000ms).
     for (let i = 0; i < 7; i++) {
@@ -762,14 +802,13 @@ describe('bootTiming', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(formatBootLog()).toContain('bw+');
 
-    // Run frame 1 of double-rAF, then switch to a real RESUME entry before frame 2 -> old boot entry must NOT get medsRaf!
-    rafQueue.shift()?.();
-    expect(rafQueue).toHaveLength(1);
+    // Run frame 1 of double-rAF (last queued), then switch to a real RESUME entry before frame 2 -> old boot entry must NOT get medsRaf!
+    rafQueue.pop()?.();
     doc.visibilityState = 'hidden';
     docListeners.get('visibilitychange')?.();
     doc.visibilityState = 'visible';
     docListeners.get('visibilitychange')?.();
-    rafQueue.shift()?.(); // frame 2 fires AFTER current switched to RESUME
+    while (rafQueue.length) rafQueue.shift()?.(); // frame 2 fires AFTER current switched to RESUME
     const bootEntry = readBootLog().find((e) => e.kind === 'boot' && e.id !== 'legacy-1');
     expect(bootEntry?.rafAfterMedsMs).toBeNull();
 
@@ -790,13 +829,13 @@ describe('bootTiming', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('index.html inline TEMP_BOOT_LOG IIFE detaches resize listeners on first resize or 5s cutoff with zero leaked globals', () => {
+  it('index.html inline TEMP_BOOT_LOG IIFE records multi-step resize timeline (852->793) and detaches at 10s cutoff with zero leaked globals', () => {
     const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
     const match = html.match(/\/\/ TEMP_BOOT_LOG:[\s\S]*?\}\)\(\);\s*\} catch \(e\) \{\}/);
     expect(match).not.toBeNull();
     const snippet = match![0];
 
-    const runSnippet = (triggerResizeAtMs: number | null) => {
+    const runSnippet = (resizes: Array<{ ms: number; h: number }>) => {
       let now = 15;
       const winListeners = new Map<string, Set<() => void>>();
       const vvListeners = new Map<string, Set<() => void>>();
@@ -842,32 +881,151 @@ describe('bootTiming', () => {
       expect(winListeners.get('resize')?.size).toBe(1);
       expect(vvListeners.get('resize')?.size).toBe(1);
 
-      if (triggerResizeAtMs !== null) {
-        now = triggerResizeAtMs;
-        fakeWin.innerHeight = 793;
-        vv.height = 793;
+      for (const step of resizes) {
+        now = step.ms;
+        fakeWin.innerHeight = step.h;
+        vv.height = step.h;
         for (const fn of [...(winListeners.get('resize') ?? [])]) fn();
-        // Both listeners detached immediately after first resize!
-        expect(winListeners.get('resize')?.size).toBe(0);
-        expect(vvListeners.get('resize')?.size).toBe(0);
-      } else {
-        vi.advanceTimersByTime(5000);
-        // Both listeners detached at 5s cutoff when no resize occurred!
-        expect(winListeners.get('resize')?.size).toBe(0);
-        expect(vvListeners.get('resize')?.size).toBe(0);
       }
+      vi.advanceTimersByTime(10_000);
+      expect(winListeners.get('resize')?.size).toBe(0);
+      expect(vvListeners.get('resize')?.size).toBe(0);
       return fakeWin.__doselyPerf as Record<string, unknown>;
     };
 
-    const withResize = runSnippet(265);
-    expect(withResize.colorScheme).toBe('dark');
-    expect(withResize.initVp).toBe('393x852');
-    expect(withResize.resizeMs).toBe(265);
-    expect(withResize.resizeVp).toBe('393x793');
-    expect(withResize.resizeVvH).toBe(793);
+    const multi = runSnippet([
+      { ms: 408, h: 852 },
+      { ms: 420, h: 852 }, // duplicate ignored
+      { ms: 1840, h: 793 },
+    ]);
+    expect(multi.colorScheme).toBe('dark');
+    expect(multi.initVp).toBe('393x852');
+    expect(multi.resizeMs).toBe(408);
+    expect(multi.resizes).toEqual([
+      { ms: 408, vp: '393x852', vvH: 852 },
+      { ms: 1840, vp: '393x793', vvH: 793 },
+    ]);
 
-    const withoutResize = runSnippet(null);
+    const withoutResize = runSnippet([]);
     expect(withoutResize.initVp).toBe('393x852');
     expect(withoutResize.resizeMs).toBeNull();
+    expect(withoutResize.resizes).toEqual([]);
+  });
+
+  it('records rAF frame freezes, LCP, and opt-in auto-upload with deduplication and privacy cleanup', async () => {
+    const store = makeStorage();
+    vi.stubGlobal('localStorage', store.api);
+    vi.setSystemTime(new Date('2026-12-17T10:00:00.000Z'));
+
+    let now = 100;
+    const rafCallbacks = new Map<number, () => void>();
+    let nextRafId = 1;
+    const lcpRef: { cb: ((list: { getEntries: () => Array<{ startTime: number }> }) => void) | null } = { cb: null };
+    class FakePO {
+      static supportedEntryTypes = ['paint', 'largest-contentful-paint'];
+      private cb: (list: { getEntries: () => Array<{ startTime: number }> }) => void;
+      constructor(cb: (list: { getEntries: () => Array<{ startTime: number }> }) => void) {
+        this.cb = cb;
+      }
+      observe(opts: { type: string }) {
+        if (opts.type === 'largest-contentful-paint') lcpRef.cb = this.cb;
+      }
+      disconnect() {}
+    }
+
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('PerformanceObserver', FakePO);
+    vi.stubGlobal('location', { href: 'https://dosely-meds.pages.dev/', origin: 'https://dosely-meds.pages.dev' });
+    vi.stubGlobal('window', {
+      innerWidth: 393,
+      innerHeight: 852,
+      __doselyPerf: {
+        scriptMs: 20,
+        rafMs: 25,
+        timeOrigin: Date.now(),
+        initVp: '393x852',
+        initVvH: 852,
+        screenH: 852,
+        dpr: 3,
+        resizes: [
+          { ms: 408, vp: '393x852', vvH: 852 },
+          { ms: 1840, vp: '393x793', vvH: 793 },
+        ],
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      hasFocus: () => true,
+      getElementById: () => makeFakeRoot('app+tiles'),
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    vi.stubGlobal('navigator', { onLine: true, userAgent: 'iPhone' });
+    vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
+      const id = nextRafId++;
+      rafCallbacks.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      rafCallbacks.delete(id);
+    });
+    vi.stubGlobal('performance', {
+      timeOrigin: Date.now(),
+      now: () => now,
+      getEntriesByType: () => [],
+      getEntriesByName: () => [],
+    });
+
+    _resetBootTimingForTest();
+    expect(isBootLogAutoSendEnabled()).toBe(false);
+    expect(isBootLogBadgeEnabled()).toBe(false);
+    noteMainStart();
+    noteReactMount();
+
+    // Deliver LCP and simulate a 2400ms WebKit compositor freeze between rAF frames.
+    lcpRef.cb?.({ getEntries: () => [{ startTime: 310 }] });
+    const runNextRaf = () => {
+      const first = rafCallbacks.entries().next().value as [number, () => void] | undefined;
+      if (!first) return;
+      rafCallbacks.delete(first[0]);
+      first[1]();
+    };
+    now = 116;
+    runNextRaf();
+    now = 2516; // 2400ms rAF freeze!
+    vi.setSystemTime(new Date(Date.now() + 2400));
+    runNextRaf();
+
+    const report = formatBootLog();
+    expect(report).toContain('lcp=310ms');
+    expect(report).toContain('raf: frames=2 maxGap=2400ms gaps=[+116..+2516(2400ms)]');
+    expect(report).toContain('resize=[408ms->393x852(vvH=852), 1840ms->393x793(vvH=793)]');
+
+    // Off by default: advancing past 8.5s sends ZERO network requests.
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Turning Auto-send ON uploads once and deduplicates identical payloads.
+    setBootLogAutoSendEnabled(true);
+    setBootLogBadgeEnabled(true);
+    await Promise.resolve();
+    expect(isBootLogAutoSendEnabled()).toBe(true);
+    expect(getBootBadgeState().enabled).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain('/debug/boot-log');
+    expect(init.method).toBe('POST');
+
+    // Manual clear preserves user's toggles; privacy clear removes them too.
+    clearBootLog({ keepLogging: true });
+    expect(isBootLogAutoSendEnabled()).toBe(true);
+    expect(isBootLogBadgeEnabled()).toBe(true);
+    clearBootLog();
+    expect(isBootLogAutoSendEnabled()).toBe(false);
+    expect(isBootLogBadgeEnabled()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

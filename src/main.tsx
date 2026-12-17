@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { BootBadge } from './components/BootBadge'; // TEMP_BOOT_LOG
 import { loadSession } from './lib/auth';
 import { noteMainStart, notePreloadDone, noteReactMount } from './lib/bootTiming'; // TEMP_BOOT_LOG
 import { isAccountDeleted, isSigningOut, pendingWipes } from './lib/session';
@@ -48,6 +49,7 @@ const mount = () => {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <App />
+      <BootBadge />
     </StrictMode>,
   );
 };

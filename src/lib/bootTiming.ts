@@ -5,13 +5,19 @@
 // writes only a tiny ~2 KB key (`medtracker.bootLog.cur`), folding older entries into the 100-entry
 // history (`medtracker.bootLog`) asynchronously after the 4s resume probe finishes.
 // To remove cleanly later: grep for `TEMP_BOOT_LOG`, delete bootTiming.ts / bootTiming.test.ts /
-// BootLogPanel.tsx, and run a one-time localStorage.removeItem for the 4 diagnostic keys.
+// BootLogPanel.tsx / BootBadge.tsx, remove the Worker /api/debug/boot-log route (plus one-time
+// DROP TABLE IF EXISTS temp_boot_logs; DELETE FROM meta WHERE key='temp_boot_log_day'; and
+// `wrangler secret delete TEMP_BOOT_LOG_READ_KEY`), and run a deferred localStorage.removeItem for
+// all 6 diagnostic keys (bootLog, bootLog.cur, lastHiddenAt, lastExit, bootLog.autoSend, bootLog.badge).
 const BUILD_ID: string = (import.meta.env.VITE_BUILD_ID ?? '').slice(0, 7) || 'dev';
+export const BOOT_BUILD_ID = BUILD_ID;
 
 const LOG_KEY = 'medtracker.bootLog';
 const CUR_KEY = 'medtracker.bootLog.cur';
 const LAST_HIDDEN_KEY = 'medtracker.lastHiddenAt';
 const LAST_EXIT_KEY = 'medtracker.lastExit';
+const AUTO_SEND_KEY = 'medtracker.bootLog.autoSend';
+const BADGE_KEY = 'medtracker.bootLog.badge';
 const MAX_ENTRIES = 100;
 /** Cap serialized history size (~350 KB, <7% of Safari's 5 MB localStorage) so diagnostics never starve app keys. */
 const MAX_LOG_CHARS = 350_000;
@@ -25,10 +31,20 @@ const RESUME_PROBE_MS = 4000;
 const BOOT_WATCHDOG_MIN_MS = 3000;
 const BOOT_WATCHDOG_POST_MEDS_MS = 2000;
 const BOOT_WATCHDOG_MAX_MS = 8000;
+const BOOT_RAF_PROBE_MS = 8000;
+const RAF_GAP_THRESHOLD_MS = 150;
+const MAX_RAF_GAPS = 6;
+const BOOT_UPLOAD_DELAY_MS = 8500;
 const HEARTBEAT_MS = 2000;
 const THAW_THRESHOLD_MS = 5000;
 const BLUR_RESUME_MIN_MS = 10_000;
 const BLUR_EVENT_MIN_MS = 2000;
+
+interface ResizeSample {
+  ms: number;
+  vp: string;
+  vvH: number | null;
+}
 
 interface BootSeed {
   scriptMs?: number;
@@ -45,6 +61,8 @@ interface BootSeed {
   resizeMs?: number | null;
   resizeVp?: string;
   resizeVvH?: number | null;
+  resizes?: ResizeSample[];
+  detachResize?: (() => void) | null;
 }
 
 interface RawNavTimes {
@@ -99,6 +117,7 @@ export interface BootEntry {
   resizeMs?: number | null;
   resizeVp?: string;
   resizeVvH?: number | null;
+  resizes?: ResizeSample[];
   rawNav?: RawNavTimes | null;
   ua: string;
   provider: string;
@@ -124,6 +143,7 @@ export interface BootEntry {
   dcl: number | null;
   loadEnd: number | null;
   fcpMs: number | null;
+  lcpMs?: number | null;
   rafMs: number | null;
   scriptMs: number | null;
   entryMs: number | null;
@@ -139,6 +159,9 @@ export interface BootEntry {
   rafAfterMedsDeltaMs?: number | null;
   rafAfterMedsWallMs?: number | null;
   medsPaintDom?: string;
+  rafFrames?: number;
+  maxRafGapMs?: number;
+  rafGaps?: string[];
   foldInfo?: string;
   t0TickMs?: number | null;
   raf1Ms?: number | null;
@@ -294,6 +317,7 @@ function makeBootEntry(): BootEntry {
     resizeMs: typeof seed.resizeMs === 'number' ? seed.resizeMs : null,
     resizeVp: seed.resizeVp || '',
     resizeVvH: typeof seed.resizeVvH === 'number' ? seed.resizeVvH : null,
+    resizes: Array.isArray(seed.resizes) ? seed.resizes.slice(0, 6) : [],
     rawNav: null,
     ua: shortUa(),
     provider: sess.provider,
@@ -318,6 +342,7 @@ function makeBootEntry(): BootEntry {
     dcl: null,
     loadEnd: null,
     fcpMs: null,
+    lcpMs: null,
     rafMs: typeof seed.rafMs === 'number' ? seed.rafMs : null,
     scriptMs: typeof seed.scriptMs === 'number' ? seed.scriptMs : null,
     entryMs: null,
@@ -333,6 +358,9 @@ function makeBootEntry(): BootEntry {
     rafAfterMedsDeltaMs: null,
     rafAfterMedsWallMs: null,
     medsPaintDom: '',
+    rafFrames: 0,
+    maxRafGapMs: 0,
+    rafGaps: [],
     foldInfo: '',
     maxStallMs: 0,
     stalls: [],
@@ -440,11 +468,19 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let flushDueAt = 0;
 let foldTimer: ReturnType<typeof setTimeout> | null = null;
 let postBootTimer: ReturnType<typeof setTimeout> | null = null;
+let resumeSwTimer: ReturnType<typeof setTimeout> | null = null;
 let t0TickTimer: ReturnType<typeof setTimeout> | null = null;
 let notifyTimer: ReturnType<typeof setTimeout> | null = null;
 let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let bootWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let bootWatchdogStarted = false;
+let bootRafId: number | null = null;
+let bootRafStarted = false;
+let bootUploadTimer: ReturnType<typeof setTimeout> | null = null;
+let lcpObserver: PerformanceObserver | null = null;
+let bootFocusLogged = false;
+let bootPageshowLogged = false;
+let badgeOriginWall = Date.now();
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let lastBeatWall = 0;
 let lastBeatMono = 0;
@@ -453,6 +489,123 @@ let swProbeStarted = false;
 let cachedCount: number | null = null;
 const updateListeners = new Set<() => void>();
 const observedResourceKeys = new Set<string>();
+const lastUploadedById = new Map<string, string>();
+
+function bootLogUploadUrl(): string | null {
+  const configured = (import.meta.env.VITE_API_BASE ?? '').trim().replace(/\/+$/, '');
+  if (configured.toLowerCase() === 'none') return null;
+  const base = configured || `${import.meta.env.BASE_URL || '/'}api`;
+  return `${base}/debug/boot-log`;
+}
+
+export function canAutoSendBootLog(): boolean {
+  return bootLogUploadUrl() !== null;
+}
+
+export function isBootLogAutoSendEnabled(): boolean {
+  try {
+    return localStorage.getItem(AUTO_SEND_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setBootLogAutoSendEnabled(enabled: boolean): void {
+  try {
+    if (enabled) localStorage.setItem(AUTO_SEND_KEY, '1');
+    else localStorage.removeItem(AUTO_SEND_KEY);
+  } catch {
+    /* ignore */
+  }
+  scheduleNotifyUpdates(0);
+  if (enabled && !cleared) void uploadRecentBootLogs(10);
+}
+
+export function isBootLogBadgeEnabled(): boolean {
+  try {
+    return localStorage.getItem(BADGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setBootLogBadgeEnabled(enabled: boolean): void {
+  try {
+    if (enabled) localStorage.setItem(BADGE_KEY, '1');
+    else localStorage.removeItem(BADGE_KEY);
+  } catch {
+    /* ignore */
+  }
+  scheduleNotifyUpdates(0);
+}
+
+export function getBootBadgeState(): {
+  enabled: boolean;
+  originPerf: number;
+  originWall: number;
+  kind: 'boot' | 'resume';
+  build: string;
+} {
+  return {
+    enabled: !cleared && isBootLogBadgeEnabled(),
+    originPerf: entryPerfOrigin,
+    originWall: badgeOriginWall,
+    kind: current.kind === 'resume' ? 'resume' : 'boot',
+    build: BUILD_ID,
+  };
+}
+
+type UploadOutcome = 'sent' | 'skipped' | 'failed';
+
+function uploadSingleEntry(entry: BootEntry, keepalive = false): Promise<UploadOutcome> {
+  if (cleared || !isBootLogAutoSendEnabled()) return Promise.resolve('skipped');
+  if (typeof fetch !== 'function') return Promise.resolve('skipped');
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return Promise.resolve('failed');
+  const url = bootLogUploadUrl();
+  if (!url) return Promise.resolve('skipped');
+  const rawText = formatEntry(entry, 0, 1);
+  // Clip well below the Worker's 8 KB text / 16 KB UTF-8 body cap so oversize entries never retry-loop.
+  const text = rawText.length > 7500 ? `${rawText.slice(0, 7490)}\n[clipped]` : rawText;
+  if (lastUploadedById.get(entry.id) === text) return Promise.resolve('skipped');
+  // Remember payload optimistically before await so rapid hide + timer don't double-POST identical text.
+  lastUploadedById.set(entry.id, text);
+  if (lastUploadedById.size > 30) {
+    const firstKey = lastUploadedById.keys().next().value;
+    if (firstKey) lastUploadedById.delete(firstKey);
+  }
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: entry.id, text }),
+    keepalive,
+  })
+    .then((res): UploadOutcome => {
+      if (!res.ok) {
+        lastUploadedById.delete(entry.id);
+        return 'failed';
+      }
+      return 'sent';
+    })
+    .catch((): UploadOutcome => {
+      lastUploadedById.delete(entry.id);
+      return 'failed';
+    });
+}
+
+/** Upload the most recent `limit` stored entries (used when enabling Auto-send or tapping "Send now"). */
+export async function uploadRecentBootLogs(limit = 10): Promise<{ sent: number; failed: number }> {
+  if (cleared || !isBootLogAutoSendEnabled()) return { sent: 0, failed: 0 };
+  if (!cleared && hasActiveEntry) capturePerformanceSnapshot();
+  const entries = readBootLog().slice(-limit);
+  let sent = 0;
+  let failed = 0;
+  for (const e of entries) {
+    const res = await uploadSingleEntry(e, false);
+    if (res === 'sent') sent++;
+    else if (res === 'failed') failed++;
+  }
+  return { sent, failed };
+}
 
 function notifyUpdatesNow(): void {
   if (notifyTimer !== null) {
@@ -561,6 +714,9 @@ function capturePerformanceSnapshot(): void {
     current.resizeMs = seed.resizeMs;
     current.resizeVp = seed.resizeVp || '';
     current.resizeVvH = typeof seed.resizeVvH === 'number' ? seed.resizeVvH : null;
+  }
+  if (Array.isArray(seed.resizes) && seed.resizes.length > (current.resizes?.length ?? 0)) {
+    current.resizes = seed.resizes.slice(0, 6).map((r) => ({ ms: r.ms, vp: r.vp, vvH: r.vvH }));
   }
   if (typeof performance === 'undefined') return;
   try {
@@ -819,6 +975,66 @@ function stopBootWatchdog(): void {
   }
 }
 
+function stopBootRafProbe(): void {
+  if (bootRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(bootRafId);
+  }
+  bootRafId = null;
+}
+
+function stopLcpObserver(): void {
+  if (lcpObserver) {
+    try {
+      lcpObserver.disconnect();
+    } catch {
+      /* ignore */
+    }
+    lcpObserver = null;
+  }
+}
+
+/**
+ * 8-second requestAnimationFrame heartbeat during cold boot. Detects WebKit compositor/paint freezes
+ * (>= 150ms between frames) that a setTimeout watchdog alone can miss when timers keep ticking.
+ */
+function startBootRafProbe(target: BootEntry): void {
+  if (cleared || bootRafStarted || current !== target || target.kind !== 'boot') return;
+  if (typeof requestAnimationFrame !== 'function') return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  bootRafStarted = true;
+  stopBootRafProbe();
+  let lastPerf = nowMs();
+  let lastWall = Date.now();
+  const startWall = lastWall;
+  const step = () => {
+    bootRafId = null;
+    if (cleared || current !== target || target.kind !== 'boot') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const p = nowMs();
+    const w = Date.now();
+    const gap = Math.max(0, p - lastPerf, w - lastWall);
+    target.rafFrames = (target.rafFrames ?? 0) + 1;
+    if (gap > (target.maxRafGapMs ?? 0)) target.maxRafGapMs = gap;
+    if (gap >= RAF_GAP_THRESHOLD_MS) {
+      if (!target.rafGaps) target.rafGaps = [];
+      if (target.rafGaps.length < MAX_RAF_GAPS) {
+        target.rafGaps.push(`+${Math.max(0, lastPerf - entryPerfOrigin)}..+${Math.max(0, p - entryPerfOrigin)}(${gap}ms)`);
+      }
+      dirty = true;
+    }
+    lastPerf = p;
+    lastWall = w;
+    const progressed = Math.max(p, (target.mountMs ?? 0) + Math.max(0, w - startWall));
+    if (progressed < BOOT_RAF_PROBE_MS) {
+      bootRafId = requestAnimationFrame(step);
+    } else {
+      dirty = true;
+      scheduleSave(200);
+    }
+  };
+  bootRafId = requestAnimationFrame(step);
+}
+
 /**
  * Isolated boot stall watchdog (zero shared state with resume `startStallWatchdog`, zero DOM/layout
  * snapshots). Runs 100ms ticks from React mount until max(mount+3s, meds+2s) capped at 8s from boot.
@@ -906,6 +1122,7 @@ function startStallWatchdog(target: BootEntry, originPerf: number, originWall: n
       resumeProbeActive = false;
       dirty = true;
       saveCurrentEntry(false, true);
+      void uploadSingleEntry(target, false);
     }
   };
   watchdogTimer = setTimeout(tick, 100);
@@ -1058,6 +1275,9 @@ function persistHidden(reason: string): void {
   stopHeartbeat();
   stopWatchdog();
   stopBootWatchdog();
+  stopBootRafProbe();
+  stopLcpObserver();
+  readSeed().detachResize?.();
   activeResumePerf = null;
   blurAt = 0;
   if (cleared) return;
@@ -1096,6 +1316,7 @@ function persistHidden(reason: string): void {
   }
   // Never parse/rewrite the 100-entry LOG_KEY on hide unless an earlier entry is still unfolded.
   saveCurrentEntry(true, !foldedPrevious || pendingFold.length > 0, false);
+  void uploadSingleEntry(current, true);
 }
 
 /** Start a first-class RESUME entry (or coalesce sibling resume events within 1.5s into breadcrumbs). */
@@ -1116,11 +1337,18 @@ function startResume(trigger: string, overrideGap?: { wallGapMs: number; monoGap
   if (!overrideGap && hiddenAt === 0 && blurAt === 0 && hasActiveEntry && current.kind === 'boot') {
     pushEvent(`first-${trigger}@+${Math.max(0, perf0 - entryPerfOrigin)}ms`);
     if (current.mountMs !== null && !bootWatchdogStarted) startBootWatchdog(current);
+    if (current.mountMs !== null && !bootRafStarted) startBootRafProbe(current);
     startHeartbeat();
     return;
   }
 
   stopBootWatchdog();
+  stopBootRafProbe();
+  stopLcpObserver();
+  if (bootUploadTimer !== null) {
+    clearTimeout(bootUploadTimer);
+    bootUploadTimer = null;
+  }
   let bgGapSec: number | null = null;
   let bgMonoSec: number | null = null;
   let prevHide = hiddenReason;
@@ -1167,6 +1395,7 @@ function startResume(trigger: string, overrideGap?: { wallGapMs: number; monoGap
   const entry = makeResumeEntry(trigger, wall0, bgGapSec, bgMonoSec, prevHide);
   current = entry;
   entryPerfOrigin = perf0;
+  badgeOriginWall = wall0;
   hasActiveEntry = true;
   observedResourceKeys.clear();
   dirty = true;
@@ -1190,7 +1419,9 @@ function startResume(trigger: string, overrideGap?: { wallGapMs: number; monoGap
     recordDomSnapshot(entry, 'paint', true);
     scheduleNotifyUpdates(50);
     // Re-probe SW health asynchronously after paint so we detect iOS SW eviction without delaying paint.
-    setTimeout(() => {
+    if (resumeSwTimer !== null) clearTimeout(resumeSwTimer);
+    resumeSwTimer = setTimeout(() => {
+      resumeSwTimer = null;
       if (cleared || seq !== resumeSeq || current !== entry) return;
       void probeServiceWorkerAndCaches(entry, false);
     }, 150);
@@ -1270,6 +1501,26 @@ function observePerformance(): void {
       /* ignore */
     }
   }
+  if (current.kind === 'boot') {
+    try {
+      if (!supported || supported.includes('largest-contentful-paint')) {
+        stopLcpObserver();
+        const lcp = new PerformanceObserver((list) => {
+          if (cleared || !hasActiveEntry || current.kind !== 'boot') return;
+          const entries = list.getEntries();
+          const last = entries[entries.length - 1];
+          if (last) {
+            current.lcpMs = Math.round(last.startTime);
+            dirty = true;
+          }
+        });
+        lcp.observe({ type: 'largest-contentful-paint', buffered: true });
+        lcpObserver = lcp;
+      }
+    } catch {
+      /* unsupported on older WebKit */
+    }
+  }
   // Observe Long Tasks (>= 50ms) where supported (Safari 17+, Chromium) for both boot & resume windows.
   try {
     if (!supported || supported.includes('longtask')) {
@@ -1331,6 +1582,10 @@ function attachLifecycleListeners(): void {
     const persisted = Boolean((e as PageTransitionEvent).persisted);
     if (persisted) startResume('pageshow-bf');
     else if (hiddenAt > 0) startResume('pageshow');
+    else if (!cleared && !bootPageshowLogged && hasActiveEntry && current.kind === 'boot') {
+      bootPageshowLogged = true;
+      noteRuntimeEvent('pageshow');
+    }
   });
   // Page Lifecycle `resume` event (fires on browsers supporting freeze/resume).
   document.addEventListener?.('resume', () => startResume('resume'));
@@ -1356,6 +1611,10 @@ function attachLifecycleListeners(): void {
         startHeartbeat();
       }
     } else {
+      if (!bootFocusLogged && hasActiveEntry && current.kind === 'boot') {
+        bootFocusLogged = true;
+        noteRuntimeEvent('focus');
+      }
       startHeartbeat();
     }
   });
@@ -1391,6 +1650,17 @@ function attachLifecycleListeners(): void {
       saveCurrentEntry();
     }
   }, 2000);
+  // Schedule opt-in auto-upload AFTER all 8s boot probes settle so upload adds 0ms to startup.
+  bootUploadTimer = setTimeout(() => {
+    bootUploadTimer = null;
+    if (cleared || current !== bootEntry) return;
+    stopLcpObserver();
+    if (isBootLogAutoSendEnabled()) {
+      saveCurrentEntry();
+      void uploadSingleEntry(bootEntry, false);
+    }
+  }, BOOT_UPLOAD_DELAY_MS);
+  (bootUploadTimer as unknown as { unref?: () => void }).unref?.();
 
   const w = window as unknown as { __doselyBootLog?: () => string; __doselyClearBootLog?: () => void };
   w.__doselyBootLog = formatBootLog;
@@ -1438,7 +1708,10 @@ export function noteReactMount(): void {
       current.mountMs = nowMs();
       recordDomSnapshot(current, 'mount', true);
       dirty = true;
-      if (listenersAttached) startBootWatchdog(current);
+      if (listenersAttached) {
+        startBootWatchdog(current);
+        startBootRafProbe(current);
+      }
     }
   } catch {
     /* ignore */
@@ -1507,6 +1780,9 @@ export function clearBootLog(opts?: { keepLogging?: boolean }): void {
   current.e2ee = '-';
   stopWatchdog();
   stopBootWatchdog();
+  stopBootRafProbe();
+  stopLcpObserver();
+  readSeed().detachResize?.();
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -1520,6 +1796,14 @@ export function clearBootLog(opts?: { keepLogging?: boolean }): void {
     clearTimeout(postBootTimer);
     postBootTimer = null;
   }
+  if (resumeSwTimer !== null) {
+    clearTimeout(resumeSwTimer);
+    resumeSwTimer = null;
+  }
+  if (bootUploadTimer !== null) {
+    clearTimeout(bootUploadTimer);
+    bootUploadTimer = null;
+  }
   if (t0TickTimer !== null) {
     clearTimeout(t0TickTimer);
     t0TickTimer = null;
@@ -1530,6 +1814,10 @@ export function clearBootLog(opts?: { keepLogging?: boolean }): void {
     localStorage.removeItem(CUR_KEY);
     localStorage.removeItem(LAST_HIDDEN_KEY);
     localStorage.removeItem(LAST_EXIT_KEY);
+    if (cleared) {
+      localStorage.removeItem(AUTO_SEND_KEY);
+      localStorage.removeItem(BADGE_KEY);
+    }
   } catch {
     /* ignore */
   }
@@ -1577,14 +1865,20 @@ function formatEntry(e: BootEntry, index: number, total: number): string {
       `  env: online=${e.online ? 'y' : 'n'} vis=${e.visAtBoot || '-'}${themePart} acct=${e.provider || '-'}(e2ee:${e.e2ee || '-'}) bg=${typeof e.bgGapSec === 'number' ? `${e.bgGapSec}s` : 'fresh'} prevExit=${e.prevExit || '-'}`,
       `  nav(${e.navType || '-'}, redir=${e.redirects ?? 0}): proto=${e.proto || '-'} xfer=${fmtBytes(e.xfer)} enc=${fmtBytes(e.encBytes)} dec=${fmtBytes(e.decBytes)}${rawPart}`,
       `  net: swBoot=${fmtMs(e.swBoot)} dns=${fmtMs(e.dns)} tcp=${fmtMs(e.tcp)} tls=${fmtMs(e.tls)} swWait=${fmtMs(e.swWait)} ttfb=${fmtMs(e.ttfb)} dl=${fmtMs(e.htmlDl)} respEnd=${fmtMs(e.respEnd)} dom=${fmtMs(e.domInt)} dcl=${fmtMs(e.dcl)} load=${fmtMs(e.loadEnd)}`,
-      `  paint: fcp=${fmtMs(e.fcpMs)} raf=${fmtMs(e.rafMs)} script=${fmtMs(e.scriptMs)} entry=${fmtMs(e.entryMs)}${stallTail}${foldPart}`,
+      `  paint: fcp=${fmtMs(e.fcpMs)}${typeof e.lcpMs === 'number' ? ` lcp=${e.lcpMs}ms` : ''} raf=${fmtMs(e.rafMs)} script=${fmtMs(e.scriptMs)} entry=${fmtMs(e.entryMs)}${stallTail}${foldPart}`,
       `  load: warmData=${fmtMs(e.warmDataMs)} warmKeys=${fmtMs(e.warmKeysMs)} keys=${fmtMs(e.keysMs)} preload=${fmtMs(e.preloadEndMs)}${e.preloadTimedOut ? '(TIMEOUT)' : ''} mount=${fmtMs(e.mountMs)} meds=${fmtMs(e.medsMs)} hydrated=${e.hydrated === null || e.hydrated === undefined ? '-' : e.hydrated ? 'y' : 'n'}${medsRafPart}`,
     );
-    if (e.initVp || typeof e.resizeMs === 'number') {
+    if (typeof e.rafFrames === 'number' && e.rafFrames > 0) {
+      const gapTail = Array.isArray(e.rafGaps) && e.rafGaps.length ? ` gaps=[${e.rafGaps.join(', ')}]` : '';
+      lines.push(`  raf: frames=${e.rafFrames} maxGap=${fmtMs(e.maxRafGapMs)}${gapTail}`);
+    }
+    if (e.initVp || typeof e.resizeMs === 'number' || (Array.isArray(e.resizes) && e.resizes.length > 0)) {
       const resStr =
-        typeof e.resizeMs === 'number'
-          ? `${e.resizeMs}ms->${e.resizeVp || '-'}(vvH=${e.resizeVvH ?? '-'})`
-          : 'none';
+        Array.isArray(e.resizes) && e.resizes.length > 0
+          ? `[${e.resizes.map((r) => `${r.ms}ms->${r.vp || '-'}(vvH=${r.vvH ?? '-'})`).join(', ')}]`
+          : typeof e.resizeMs === 'number'
+            ? `${e.resizeMs}ms->${e.resizeVp || '-'}(vvH=${e.resizeVvH ?? '-'})`
+            : 'none';
       lines.push(
         `  vp: init=${e.initVp || '-'}(vvH=${e.initVvH ?? '-'},scrH=${e.screenH ?? '-'},dpr=${e.dpr ?? '-'}) resize=${resStr}`,
       );
@@ -1648,18 +1942,30 @@ export function _resetBootTimingForTest(): void {
   stopHeartbeat();
   stopWatchdog();
   stopBootWatchdog();
+  stopBootRafProbe();
+  stopLcpObserver();
+  readSeed().detachResize?.();
   bootWatchdogStarted = false;
+  bootRafStarted = false;
+  bootFocusLogged = false;
+  bootPageshowLogged = false;
+  badgeOriginWall = Date.now();
   if (flushTimer !== null) clearTimeout(flushTimer);
   if (foldTimer !== null) clearTimeout(foldTimer);
   if (postBootTimer !== null) clearTimeout(postBootTimer);
+  if (resumeSwTimer !== null) clearTimeout(resumeSwTimer);
+  if (bootUploadTimer !== null) clearTimeout(bootUploadTimer);
   if (t0TickTimer !== null) clearTimeout(t0TickTimer);
   if (notifyTimer !== null) clearTimeout(notifyTimer);
   flushTimer = null;
   flushDueAt = 0;
   foldTimer = null;
   postBootTimer = null;
+  resumeSwTimer = null;
+  bootUploadTimer = null;
   t0TickTimer = null;
   notifyTimer = null;
+  lastUploadedById.clear();
   hiddenAt = 0;
   hiddenMono = 0;
   hiddenReason = '-';

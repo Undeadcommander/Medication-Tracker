@@ -141,6 +141,8 @@
               resizeMs: null,
               resizeVp: '',
               resizeVvH: null,
+              resizes: [],
+              detachResize: null,
             };
             window.__doselyPerf = perfSeed;
             if (typeof requestAnimationFrame === 'function') {
@@ -150,23 +152,32 @@
                 }
               });
             }
-            // Bounded first-resize probe (detaches immediately on first resize or after 5s so later keyboard/zoom never pollutes boot).
+            // Bounded resize timeline probe (records up to 6 distinct viewport transitions over the first 10s so late safe-area/status-bar resizes like 852->793 are captured).
             var detachResize = function () {
               window.removeEventListener('resize', onBootResize);
               if (vv && vv.removeEventListener) vv.removeEventListener('resize', onBootResize);
               clearTimeout(resizeCutoff);
             };
+            perfSeed.detachResize = detachResize;
             var onBootResize = function () {
+              var ms = typeof performance !== 'undefined' && performance.now ? Math.round(performance.now()) : 0;
+              var vp = window.innerWidth > 0 && window.innerHeight > 0 ? window.innerWidth + 'x' + window.innerHeight : '';
+              var vvH = vv && typeof vv.height === 'number' ? Math.round(vv.height) : null;
               if (perfSeed.resizeMs === null) {
-                perfSeed.resizeMs = typeof performance !== 'undefined' && performance.now ? Math.round(performance.now()) : 0;
-                perfSeed.resizeVp = window.innerWidth > 0 && window.innerHeight > 0 ? window.innerWidth + 'x' + window.innerHeight : '';
-                perfSeed.resizeVvH = vv && typeof vv.height === 'number' ? Math.round(vv.height) : null;
+                perfSeed.resizeMs = ms;
+                perfSeed.resizeVp = vp;
+                perfSeed.resizeVvH = vvH;
               }
-              detachResize();
+              var list = perfSeed.resizes;
+              var prev = list.length ? list[list.length - 1] : null;
+              if (!prev || prev.vp !== vp || prev.vvH !== vvH) {
+                list.push({ ms: ms, vp: vp, vvH: vvH });
+                if (list.length >= 6) detachResize();
+              }
             };
             window.addEventListener('resize', onBootResize);
             if (vv && vv.addEventListener) vv.addEventListener('resize', onBootResize);
-            var resizeCutoff = setTimeout(detachResize, 5000);
+            var resizeCutoff = setTimeout(detachResize, 10000);
           })();
         } catch (e) {}
         var bootSession = JSON.parse(localStorage.getItem('medtracker.session') || 'null');

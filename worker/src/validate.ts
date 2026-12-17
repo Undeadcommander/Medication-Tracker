@@ -12,7 +12,12 @@ export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 /** Every other POST (subscribe, unsubscribe, snooze, test) is a few KB at most. */
 export const MAX_SMALL_BODY_BYTES = 64 * 1024;
 /** Body cap for a POST route: only the full reminder sync needs the large one. */
-export const bodyLimitFor = (path: string) => (path === '/api/push/reminders' ? MAX_BODY_BYTES : MAX_SMALL_BODY_BYTES);
+export const bodyLimitFor = (path: string) =>
+  path === '/api/push/reminders'
+    ? MAX_BODY_BYTES
+    : path === '/api/debug/boot-log' // TEMP_BOOT_LOG
+      ? 16 * 1024
+      : MAX_SMALL_BODY_BYTES;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{22,128}$/;
 const REMINDER_ID_RE = /^[^\s\u0000-\u001f\u007f]{1,120}@\d{1,16}$/;
 /** base64 or base64url (padded or not); the decoded key lengths are checked at subscribe. */

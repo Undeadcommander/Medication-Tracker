@@ -12,6 +12,12 @@ const mocks = vi.hoisted(() => ({
   formatBootLog: vi.fn(() => '#2 sample boot log'),
   clearBootLog: vi.fn(),
   onBootLogUpdate: vi.fn<(cb: () => void) => () => void>(() => () => {}),
+  canAutoSendBootLog: vi.fn(() => true),
+  isBootLogAutoSendEnabled: vi.fn(() => false),
+  setBootLogAutoSendEnabled: vi.fn(),
+  isBootLogBadgeEnabled: vi.fn(() => false),
+  setBootLogBadgeEnabled: vi.fn(),
+  uploadRecentBootLogs: vi.fn(async () => ({ sent: 2, failed: 0 })),
 }));
 
 vi.mock('../lib/avatarCache', () => ({
@@ -21,10 +27,17 @@ vi.mock('../lib/avatarCache', () => ({
   evictAvatarSwEntry: mocks.evictAvatarSwEntry,
 }));
 vi.mock('../lib/bootTiming', () => ({
+  BOOT_BUILD_ID: 'abc1234',
   bootLogCount: mocks.bootLogCount,
   formatBootLog: mocks.formatBootLog,
   clearBootLog: mocks.clearBootLog,
   onBootLogUpdate: mocks.onBootLogUpdate,
+  canAutoSendBootLog: mocks.canAutoSendBootLog,
+  isBootLogAutoSendEnabled: mocks.isBootLogAutoSendEnabled,
+  setBootLogAutoSendEnabled: mocks.setBootLogAutoSendEnabled,
+  isBootLogBadgeEnabled: mocks.isBootLogBadgeEnabled,
+  setBootLogBadgeEnabled: mocks.setBootLogBadgeEnabled,
+  uploadRecentBootLogs: mocks.uploadRecentBootLogs,
 }));
 
 import { AccountMenu, Avatar } from './AccountMenu';
@@ -284,9 +297,18 @@ describe('AccountMenu & BootLogPanel', () => {
 
     const toggle = findAll(container, (n) => hasClass(n, 'account-perf-toggle'))[0]!;
     expect(toggle.textContent).toContain('Startup log (2)');
+    expect(toggle.textContent).toContain('abc1234');
     act(() => toggle.fire?.('click'));
     expect(mocks.formatBootLog).toHaveBeenCalledTimes(1);
     expect(findAll(container, (n) => hasClass(n, 'account-perf-code'))[0]?.textContent).toBe('#2 sample boot log');
+
+    // Auto-send and Timer badge toggles are off by default and invoke their setters on tap.
+    const autoSendBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Auto-send: Off')[0]!;
+    act(() => autoSendBtn.fire?.('click'));
+    expect(mocks.setBootLogAutoSendEnabled).toHaveBeenCalledWith(true);
+    const badgeBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Timer badge: Off')[0]!;
+    act(() => badgeBtn.fire?.('click'));
+    expect(mocks.setBootLogBadgeEnabled).toHaveBeenCalledWith(true);
 
     // Copy updates button label and polite aria-live status.
     const copyBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Copy all')[0]!;

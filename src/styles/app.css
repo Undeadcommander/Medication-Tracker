@@ -275,11 +275,31 @@
   user-select: all;
   -webkit-user-select: all;
 }
+.account-perf-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .account-perf-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
+}
+.boot-timer-badge {
+  position: fixed;
+  right: 10px;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+  z-index: 9999;
+  pointer-events: none;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(19, 32, 29, 0.86);
+  color: #e6eeec;
+  border: 1px solid rgba(45, 212, 191, 0.35);
+  font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.01em;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
 }
 /* TEMP_BOOT_LOG END */
 
