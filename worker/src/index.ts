@@ -23,24 +23,6 @@ const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
 const jsonError = (error: string, status: number) => json({ error }, status);
 
-// TEMP_BOOT_LOG: constant-time Bearer token check via SHA-256 so secret length never leaks.
-async function bootLogAuthorized(request: Request, secret: string): Promise<boolean> {
-  const auth = request.headers.get('Authorization') ?? '';
-  if (!auth.startsWith('Bearer ')) return false;
-  const token = auth.slice(7).trim();
-  if (!token) return false;
-  const enc = new TextEncoder();
-  const [a, b] = await Promise.all([
-    crypto.subtle.digest('SHA-256', enc.encode(token)),
-    crypto.subtle.digest('SHA-256', enc.encode(secret)),
-  ]);
-  const av = new Uint8Array(a);
-  const bv = new Uint8Array(b);
-  let diff = 0;
-  for (let i = 0; i < av.length; i++) diff |= av[i]! ^ bv[i]!;
-  return diff === 0;
-}
-
 // Per isolate (a deploy or secret change starts new ones). Same inputs as the Durable Object's.
 let origins: { raw: string | undefined; set: Set<string> } | null = null;
 let vapid: { raw: string; load: Promise<VapidLoad> } | null = null;
@@ -86,26 +68,8 @@ export default {
     if (request.method === 'OPTIONS') {
       return withHeaders(new Response(null, { status: origin && allowed.has(origin) ? 204 : 403 }), cors);
     }
-    // TEMP_BOOT_LOG: temporary remote boot-log endpoint (active only when TEMP_BOOT_LOG_READ_KEY secret >= 32 chars is set).
-    const bootLogSecret = env.TEMP_BOOT_LOG_READ_KEY?.trim() ?? '';
-    const isBootLogRoute = bootLogSecret.length >= 32 && url.pathname === '/api/debug/boot-log';
-    if (isBootLogRoute) {
-      if (request.method === 'GET' || request.method === 'DELETE') {
-        if (!(await bootLogAuthorized(request, bootLogSecret))) {
-          return withHeaders(jsonError('unauthorized', 401), cors);
-        }
-      } else if (request.method === 'POST') {
-        if (!origin || !allowed.has(origin)) {
-          return withHeaders(jsonError('forbidden origin', 403), cors);
-        }
-      } else {
-        return withHeaders(jsonError('not found', 404), cors);
-      }
-    }
-
     // Only known routes reach the Durable Object, so stray requests cost no DO request.
     const known =
-      isBootLogRoute ||
       (request.method === 'GET' && (url.pathname === '/api/health' || url.pathname === '/api/push/public-key')) ||
       (request.method === 'POST' &&
         /^\/api\/push\/(subscribe|unsubscribe|reminders|snooze|test)$/.test(url.pathname));

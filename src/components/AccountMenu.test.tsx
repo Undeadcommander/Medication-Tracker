@@ -8,39 +8,11 @@ const mocks = vi.hoisted(() => ({
   warmCachedAvatar: vi.fn<(userId: string, url: string) => Promise<string | null>>(async () => null),
   clearCachedAvatar: vi.fn(),
   evictAvatarSwEntry: vi.fn(),
-  bootLogCount: vi.fn(() => 2),
-  formatBootLog: vi.fn(() => '#2 sample boot log'),
-  clearBootLog: vi.fn(),
-  onBootLogUpdate: vi.fn<(cb: () => void) => () => void>(() => () => {}),
-  canAutoSendBootLog: vi.fn(() => true),
-  isBootLogAutoSendEnabled: vi.fn(() => false),
-  setBootLogAutoSendEnabled: vi.fn(),
-  isBootLogBadgeEnabled: vi.fn(() => false),
-  setBootLogBadgeEnabled: vi.fn(),
-  uploadRecentBootLogs: vi.fn(async () => ({ sent: 2, failed: 0 })),
 }));
 
-vi.mock('../lib/avatarCache', () => ({
-  readCachedAvatar: mocks.readCachedAvatar,
-  warmCachedAvatar: mocks.warmCachedAvatar,
-  clearCachedAvatar: mocks.clearCachedAvatar,
-  evictAvatarSwEntry: mocks.evictAvatarSwEntry,
-}));
-vi.mock('../lib/bootTiming', () => ({
-  BOOT_BUILD_ID: 'abc1234',
-  bootLogCount: mocks.bootLogCount,
-  formatBootLog: mocks.formatBootLog,
-  clearBootLog: mocks.clearBootLog,
-  onBootLogUpdate: mocks.onBootLogUpdate,
-  canAutoSendBootLog: mocks.canAutoSendBootLog,
-  isBootLogAutoSendEnabled: mocks.isBootLogAutoSendEnabled,
-  setBootLogAutoSendEnabled: mocks.setBootLogAutoSendEnabled,
-  isBootLogBadgeEnabled: mocks.isBootLogBadgeEnabled,
-  setBootLogBadgeEnabled: mocks.setBootLogBadgeEnabled,
-  uploadRecentBootLogs: mocks.uploadRecentBootLogs,
-}));
+vi.mock('../lib/avatarCache', () => mocks);
 
-import { AccountMenu, Avatar } from './AccountMenu';
+import { Avatar } from './AccountMenu';
 
 interface FakeNode {
   nodeType: number;
@@ -132,13 +104,8 @@ function installDom() {
         listeners.get(t)?.delete(fn);
       },
       fire(type) {
-        const ev = { type, target: this, currentTarget: this, bubbles: true, cancelable: true, preventDefault() {}, stopPropagation() {} };
-        let cur: FakeNode | null = this;
-        while (cur) {
-          ev.currentTarget = cur;
-          for (const fn of [...(cur.listeners?.get(type) ?? [])]) fn(ev);
-          cur = cur.parentNode;
-        }
+        const ev = { type, target: this, currentTarget: this, bubbles: false, cancelable: false, preventDefault() {}, stopPropagation() {} };
+        for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
       },
     };
     return el;
@@ -199,8 +166,6 @@ let root: Root;
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.readCachedAvatar.mockReturnValue(null);
-  mocks.bootLogCount.mockReturnValue(2);
-  mocks.formatBootLog.mockReturnValue('#2 sample boot log');
   container = installDom();
   root = createRoot(container as unknown as Element);
 });
@@ -260,98 +225,5 @@ describe('Avatar', () => {
 
     act(() => root.render(<Avatar user={{ ...USER, picture: pic2 }} />));
     expect(findAll(container, (n) => n.tagName === 'IMG')[0]?.getAttribute?.('src')).toBe('data:image/png;base64,NEW');
-  });
-});
-
-describe('AccountMenu & BootLogPanel', () => {
-  it('places BootLogPanel outside role="menu", supports expand/copy/clear, and guards double-tap share', async () => {
-    const writeText = vi.fn(async () => {});
-    let rejectShare!: (e: unknown) => void;
-    const share = vi.fn(() => new Promise<void>((_res, rej) => (rejectShare = rej)));
-    const createObjectURL = vi.fn(() => 'blob:should-not-run');
-    vi.stubGlobal('navigator', {
-      clipboard: { writeText },
-      share,
-      canShare: () => true,
-    });
-    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
-
-    act(() =>
-      root.render(
-        <AccountMenu
-          user={USER}
-          onNotifications={() => {}}
-          onSignOut={() => {}}
-          onDeleteAccount={() => {}}
-        />,
-      ),
-    );
-
-    const openBtn = findAll(container, (n) => hasClass(n, 'account-button'))[0]!;
-    act(() => openBtn.fire?.('click'));
-
-    // role="menu" only wraps role="menuitem" actions; BootLogPanel sits outside role="menu".
-    const menuRole = findAll(container, (n) => n.getAttribute?.('role') === 'menu')[0]!;
-    expect(menuRole).toBeDefined();
-    expect(findAll(menuRole, (n) => hasClass(n, 'account-perf-toggle'))).toHaveLength(0);
-
-    const toggle = findAll(container, (n) => hasClass(n, 'account-perf-toggle'))[0]!;
-    expect(toggle.textContent).toContain('Startup log (2)');
-    expect(toggle.textContent).toContain('abc1234');
-    act(() => toggle.fire?.('click'));
-    expect(mocks.formatBootLog).toHaveBeenCalledTimes(1);
-    expect(findAll(container, (n) => hasClass(n, 'account-perf-code'))[0]?.textContent).toBe('#2 sample boot log');
-
-    // Auto-send and Timer badge toggles are off by default and invoke their setters on tap.
-    const autoSendBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Auto-send: Off')[0]!;
-    act(() => autoSendBtn.fire?.('click'));
-    expect(mocks.setBootLogAutoSendEnabled).toHaveBeenCalledWith(true);
-    const badgeBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Timer badge: Off')[0]!;
-    act(() => badgeBtn.fire?.('click'));
-    expect(mocks.setBootLogBadgeEnabled).toHaveBeenCalledWith(true);
-
-    // Copy updates button label and polite aria-live status.
-    const copyBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Copy all')[0]!;
-    await act(async () => {
-      copyBtn.fire?.('click');
-      await Promise.resolve();
-    });
-    expect(writeText).toHaveBeenCalledWith('#2 sample boot log');
-    expect(findAll(container, (n) => n.getAttribute?.('aria-live') === 'polite')[0]?.textContent).toBe(
-      'Startup log copied to clipboard',
-    );
-
-    // Double-tapping Save .txt ignores the second tap while share is in flight and never falls back to blob: on rejection.
-    const saveBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save .txt')[0]!;
-    act(() => {
-      saveBtn.fire?.('click');
-      saveBtn.fire?.('click');
-    });
-    expect(share).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      rejectShare(Object.assign(new Error('in flight'), { name: 'InvalidStateError' }));
-      await Promise.resolve();
-    });
-    expect(createObjectURL).not.toHaveBeenCalled();
-
-    // Live updates from a finishing post-resume probe refresh count and open report.
-    const updateCb = mocks.onBootLogUpdate.mock.calls[0]?.[0];
-    expect(updateCb).toBeTypeOf('function');
-    mocks.bootLogCount.mockReturnValue(3);
-    mocks.formatBootLog.mockReturnValue('#3 RESUME(vis) updated');
-    act(() => updateCb?.());
-    expect(toggle.textContent).toContain('Startup log (3)');
-    expect(findAll(container, (n) => hasClass(n, 'account-perf-code'))[0]?.textContent).toBe('#3 RESUME(vis) updated');
-
-    // Clear calls clearBootLog({ keepLogging: true }) so next background reopen still records.
-    mocks.bootLogCount.mockReturnValue(0);
-    mocks.formatBootLog.mockReturnValue('Log cleared. Next launch or background reopen will appear here.');
-    const clearBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Clear')[0]!;
-    act(() => clearBtn.fire?.('click'));
-    expect(mocks.clearBootLog).toHaveBeenCalledWith({ keepLogging: true });
-    expect(findAll(container, (n) => hasClass(n, 'account-perf-code'))[0]?.textContent).toBe(
-      'Log cleared. Next launch or background reopen will appear here.',
-    );
-    expect(toggle.textContent).toContain('Startup log (0)');
   });
 });

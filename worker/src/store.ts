@@ -35,8 +35,6 @@ export interface Env {
   ALLOWED_ORIGINS?: string;
   /** Dev/test only: exact origins accepted as push endpoints besides the real push services. */
   EXTRA_PUSH_ORIGINS?: string;
-  /** TEMP_BOOT_LOG: secret bearer token enabling temporary /api/debug/boot-log capture & reads. */
-  TEMP_BOOT_LOG_READ_KEY?: string;
 }
 
 /** Same as server/index.ts: a reminder more than 15 minutes late is dropped, not sent. */
@@ -71,11 +69,7 @@ export const DAILY_PUSHES = 120;
 export const DAILY_PUSHES_UNPROVEN = 20;
 /** Requests per client IP (IPv6: per /64) per window, by route kind. */
 export const IP_WINDOW_MS = 10 * 60_000;
-export const IP_LIMITS = { subscribe: 10, test: 6, write: 120, bootLog: 30 } as const; // TEMP_BOOT_LOG: bootLog
-const TEMP_BOOT_LOG_MAX_ROWS = 100; // TEMP_BOOT_LOG
-const TEMP_BOOT_LOG_MAX_TEXT = 8192; // TEMP_BOOT_LOG
-const TEMP_BOOT_LOG_DAILY_CAP = 500; // TEMP_BOOT_LOG
-const TEMP_BOOT_LOG_ID_RE = /^[A-Za-z0-9._-]{1,64}$/; // TEMP_BOOT_LOG
+export const IP_LIMITS = { subscribe: 10, test: 6, write: 120 } as const;
 const MAX_IP_KEYS = 5_000;
 /** The cron watchdog re-arms an alarm that is missing or this overdue. */
 export const ALARM_OVERDUE_MS = 2 * 60_000;
@@ -224,7 +218,6 @@ const ROUTE_CLASS: Record<string, IpClass> = {
   '/api/push/unsubscribe': 'write',
   '/api/push/reminders': 'write',
   '/api/push/snooze': 'write',
-  '/api/debug/boot-log': 'bootLog', // TEMP_BOOT_LOG
 };
 
 const DUE_COLUMNS = `r.device_id, r.id, r.med_id, r.at, r.doses, r.snoozed, r.orig_id, r.orig_at, r.due_at, r.tries,
@@ -302,12 +295,6 @@ export class PushStore extends DurableObject<Env> {
         num REAL NOT NULL,
         at INTEGER NOT NULL
       ) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS temp_boot_logs (
-        id TEXT PRIMARY KEY,
-        at INTEGER NOT NULL,
-        text TEXT NOT NULL
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS temp_boot_logs_at ON temp_boot_logs (at);
     `);
   }
 
@@ -334,24 +321,6 @@ export class PushStore extends DurableObject<Env> {
         ? json({ ok: true, devices, push: 'ready', time })
         : json({ ok: false, devices, push: 'misconfigured', problem: v.problem, time }, 503);
     }
-    if (path === '/api/debug/boot-log' && (method === 'GET' || method === 'DELETE')) {
-      // TEMP_BOOT_LOG: authenticated at the Worker edge via TEMP_BOOT_LOG_READ_KEY.
-      if (method === 'DELETE') {
-        this.sql.exec('DELETE FROM temp_boot_logs');
-        return json({ ok: true, cleared: true });
-      }
-      const u = new URL(request.url);
-      const rawLimit = Number(u.searchParams.get('limit') || '50');
-      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(TEMP_BOOT_LOG_MAX_ROWS, Math.floor(rawLimit))) : 50;
-      const rows = this.sql
-        .exec<{ id: string; at: number; text: string }>('SELECT id, at, text FROM temp_boot_logs ORDER BY at DESC, id DESC LIMIT ?', limit)
-        .toArray();
-      if (u.searchParams.get('format') === 'text') {
-        const text = rows.map((r) => r.text).join('\n\n') || '(no boot logs yet)';
-        return new Response(text, { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-      }
-      return json({ count: rows.length, entries: rows });
-    }
     if (method === 'POST' && path in ROUTE_CLASS) {
       // Cloudflare sets CF-Connecting-IP on every request it receives (clients can't forge it).
       const ip = request.headers.get('CF-Connecting-IP');
@@ -368,8 +337,6 @@ export class PushStore extends DurableObject<Env> {
           return json(await this.snooze(body));
         case '/api/push/test':
           return json(await this.test(body));
-        case '/api/debug/boot-log': // TEMP_BOOT_LOG
-          return json(this.storeBootLog(body));
       }
     }
     return json({ error: 'not found' }, 404);
@@ -966,49 +933,5 @@ export class PushStore extends DurableObject<Env> {
       }
     }
     return attempted;
-  }
-
-  // TEMP_BOOT_LOG: temporary diagnostic boot-log storage (capped at 100 rows, 7d retention, 500 writes/day).
-  private storeBootLog(raw: unknown): { ok: true } {
-    const o = asObject(raw);
-    const id = o.id;
-    if (typeof id !== 'string' || !TEMP_BOOT_LOG_ID_RE.test(id)) return bad('invalid log id');
-    const text = o.text;
-    if (typeof text !== 'string' || text.length < 1 || text.length > TEMP_BOOT_LOG_MAX_TEXT) {
-      return bad('invalid log text');
-    }
-    const now = Date.now();
-    // Always use server time for ordering/retention so forged future client timestamps can't pin rows or evict real entries.
-    const at = now;
-    const today = Math.floor(now / DAY_MS);
-    const dayRow = this.sql.exec<{ num: number; at: number }>(`SELECT num, at FROM meta WHERE key = 'temp_boot_log_day'`).toArray()[0];
-    const countToday = dayRow && dayRow.at === today ? dayRow.num : 0;
-    if (countToday >= TEMP_BOOT_LOG_DAILY_CAP) throw new HttpError(429, 'daily boot log cap reached');
-    // Strip C0/C1 control characters (including ANSI ESC) while preserving \t and \n.
-    const cleanText = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '');
-    if (!cleanText.trim()) return bad('invalid log text');
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(
-        `INSERT INTO meta (key, num, at) VALUES ('temp_boot_log_day', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET num = excluded.num, at = excluded.at`,
-        countToday + 1,
-        today,
-      );
-      this.sql.exec(
-        `INSERT INTO temp_boot_logs (id, at, text) VALUES (?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET at = excluded.at, text = excluded.text`,
-        id,
-        at,
-        cleanText,
-      );
-      this.sql.exec('DELETE FROM temp_boot_logs WHERE at < ?', now - 7 * DAY_MS);
-      this.sql.exec(
-        `DELETE FROM temp_boot_logs WHERE id NOT IN (
-           SELECT id FROM temp_boot_logs ORDER BY at DESC, id DESC LIMIT ?
-         )`,
-        TEMP_BOOT_LOG_MAX_ROWS,
-      );
-    });
-    return { ok: true };
   }
 }

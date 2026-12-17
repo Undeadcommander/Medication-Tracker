@@ -3,8 +3,6 @@
 // non-extractable, the key can be used for encryption here but its bytes can't be read back out,
 // even by the app's own code.
 
-import { noteRuntimeEvent } from './bootTiming'; // TEMP_BOOT_LOG
-
 const DB_NAME = 'medtracker-keys';
 const DB_VERSION = 1;
 const STORE = 'keys';
@@ -94,7 +92,6 @@ async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRe
   } catch (e) {
     // If the cached connection closed between openDb() and db.transaction(), reopen once.
     if (e instanceof Error && e.name === 'InvalidStateError') {
-      noteRuntimeEvent('key-reopen'); // TEMP_BOOT_LOG
       dbPromise = null;
       return runOnce(mode, fn);
     }

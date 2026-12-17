@@ -23,7 +23,6 @@ import {
 import { logsByMed, stampEdit, supplyOnHand, unitsPerDose } from './supply';
 import { accountDeletedSince, checkDeletedElsewhere, deletionMark, holdSession, isAccountDeleted, isSigningOut, pendingWipes } from './session';
 import { loadDeviceKey, type StoredKey } from './keyStore';
-import { noteKeysLoaded, noteMedsLoaded, noteRuntimeEvent } from './bootTiming'; // TEMP_BOOT_LOG
 import { encryptionMarker as readEncryptionMarker } from './encryptionMarker';
 import type { SyncHandle, SyncStatus, UnlockedKey } from './sync';
 
@@ -255,7 +254,6 @@ export function preloadLaunchData(userId: string, syncUid?: string): Promise<voi
     entry.keyPromise = keyPromise;
     entry.ready = keyPromise
       .then((stored) => {
-        noteKeysLoaded(); // TEMP_BOOT_LOG
         if (!stored) {
           entry.keyConfirmedMissing = true;
           return;
@@ -876,21 +874,11 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
           show(EMPTY_DATA);
           if (readyRef.current!.done) readyRef.current = deferred();
         }
-        // TEMP_BOOT_LOG START: restore `onStatus: setSyncStatus` after iOS diagnosis
-        let lastSyncTag = '';
         handle = sync.startSync({
           uid: syncUid,
           getLocal: () => dataRef.current,
           applyRemote,
-          onStatus: (s) => {
-            const tag = s ? `${s.state}/${s.lock}${s.checkingLocalKey ? ':key' : ''}` : 'none';
-            if (tag !== lastSyncTag) {
-              lastSyncTag = tag;
-              noteRuntimeEvent(`sync:${tag}`);
-            }
-            setSyncStatus(s);
-          },
-          // TEMP_BOOT_LOG END
+          onStatus: setSyncStatus,
           onAccountDeleted: () => onAccountDeletedRef.current?.(),
           // Signed out, or deleted in any tab (told or not): nothing more is queued, kept or uploaded.
           isEnded: () => endedFnRef.current(),
@@ -1044,7 +1032,6 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       window.addEventListener('storage', onStorage);
       loadedRef.current = true;
       setLoaded(true);
-      noteMedsLoaded(true); // TEMP_BOOT_LOG
       if (!readyRef.current!.done) readyRef.current!.resolve();
       syncRef.current?.localShown?.();
       return () => {
@@ -1113,7 +1100,6 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
         show(d);
         loadedRef.current = true;
         setLoaded(true);
-        noteMedsLoaded(false); // TEMP_BOOT_LOG
         readyRef.current!.resolve();
         // Shown again (e.g. encrypting it failed): edits queued while it was hidden go up now.
         syncRef.current?.localShown?.();

@@ -3,7 +3,6 @@
 // keys, the Firestore offline cache and reminders).
 import { clearSession, deleteFirebaseUser, loadSession, reauthenticateForDeletion, signOut, type User } from './auth';
 import { clearCachedAvatar } from './avatarCache';
-import { clearBootLog } from './bootTiming'; // TEMP_BOOT_LOG
 import { clearDrugInfoCache } from './drugCache';
 import { disablePush, forgetReminderState, stopLocalReminders, syncReminders } from './push';
 import {
@@ -71,7 +70,6 @@ export async function wipeDevice(user: User, opts: { keepFirebaseSignIn?: boolea
     await releaseGuestSync();
   }
   clearDrugInfoCache(); // names of the medications looked up here
-  clearBootLog(); // TEMP_BOOT_LOG: wipe startup timing logs on sign-out / account deletion
   clearSession();
   if (!opts.keepFirebaseSignIn) await signOut(user).catch(() => {});
   if (failed) throw failed;
@@ -392,7 +390,6 @@ async function removeLeftovers(userId: string): Promise<void> {
   const synced = userId.startsWith('firebase:');
   if (synced) await forgetSyncState(userId.slice('firebase:'.length));
   clearCachedAvatar(userId);
-  clearBootLog(); // TEMP_BOOT_LOG
   clearDrugInfoCache(); // names of the medications looked up here (only this app's)
   if (synced) {
     // The Firestore offline cache (only this app's) is shared by every account, so it's cleared
@@ -418,7 +415,6 @@ async function removeSignOutLeftovers(userId: string): Promise<void> {
   const synced = userId.startsWith('firebase:');
   if (synced) await forgetSyncState(userId.slice('firebase:'.length));
   clearCachedAvatar(userId);
-  clearBootLog(); // TEMP_BOOT_LOG
   clearDrugInfoCache();
   if (synced) {
     // (In case clearing it was what failed; as for a deletion, see removeLeftovers.)

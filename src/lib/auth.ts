@@ -5,7 +5,6 @@ import type { Auth, User as FirebaseUser } from 'firebase/auth';
 // Public Firebase web config (safe to commit: access is controlled by Firebase's authorized domains).
 import committedConfig from '../firebase-config.json';
 import { clearCachedAvatar } from './avatarCache';
-import { clearBootLog } from './bootTiming'; // TEMP_BOOT_LOG
 import { SESSION_KEY } from './session';
 
 export interface User {
@@ -279,7 +278,6 @@ export function saveSession(user: User): void {
 
 export function clearSession(): void {
   clearCachedAvatar();
-  clearBootLog(); // TEMP_BOOT_LOG: never leave startup logs behind after sign-out / revocation
   try {
     localStorage.removeItem(SESSION_KEY);
   } catch {

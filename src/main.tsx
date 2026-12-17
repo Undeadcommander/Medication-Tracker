@@ -1,16 +1,12 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
-import { BootBadge } from './components/BootBadge'; // TEMP_BOOT_LOG
 import { loadSession } from './lib/auth';
-import { noteMainStart, notePreloadDone, noteReactMount } from './lib/bootTiming'; // TEMP_BOOT_LOG
 import { isAccountDeleted, isSigningOut, pendingWipes } from './lib/session';
 import { preloadLaunchData } from './lib/store';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/app.css';
-
-noteMainStart(); // TEMP_BOOT_LOG
 
 // If a long-lived tab tries to load a lazy chunk after multiple deploys purged its old hash,
 // reload to pick up the current deployment (throttled to at most once per 10 s, skipped offline or
@@ -45,11 +41,9 @@ const syncUid =
     : undefined;
 
 const mount = () => {
-  noteReactMount(); // TEMP_BOOT_LOG
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <App />
-      <BootBadge />
     </StrictMode>,
   );
 };
@@ -57,16 +51,15 @@ const mount = () => {
 if (canPreload) {
   const ready = preloadLaunchData(saved.id, syncUid);
   let mounted = false;
-  const go = (timedOut: boolean) => { // TEMP_BOOT_LOG: simplify to () => when removing bootTiming
+  const go = () => {
     if (mounted) return;
     mounted = true;
-    notePreloadDone(timedOut); // TEMP_BOOT_LOG
     mount();
   };
-  const timer = setTimeout(() => go(true), LAUNCH_PRELOAD_WAIT_MS); // TEMP_BOOT_LOG
+  const timer = setTimeout(go, LAUNCH_PRELOAD_WAIT_MS);
   void ready.finally(() => {
     clearTimeout(timer);
-    go(false); // TEMP_BOOT_LOG
+    go();
   });
 } else {
   // Release any unused warm IndexedDB handles if the session wasn't eligible for launch preload.
