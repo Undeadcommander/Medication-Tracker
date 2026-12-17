@@ -6,6 +6,7 @@
 // and the encrypted copy of a locked account's data (see localSeal.ts).
 import type { AppData, DoseLog, Medication } from '../../shared/types';
 import { diffById } from './arrayDiff';
+import { noteRuntimeEvent } from './bootTiming'; // TEMP_BOOT_LOG
 import { mergeMed, primeLogsByMed } from './supply';
 
 /** Two versions of one log: the newer action wins (ties: the second). */
@@ -109,6 +110,7 @@ async function withDb<T>(fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
     return await fn(db);
   } catch (e) {
     if (e instanceof Error && e.name === 'InvalidStateError') {
+      noteRuntimeEvent('idb-reopen'); // TEMP_BOOT_LOG
       dbPromise = null;
       return fn(await openDb());
     }

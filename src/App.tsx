@@ -15,6 +15,7 @@ import {
 import { MedGrid } from './components/MedTile';
 import { TodayPanel } from './components/TodayPanel';
 import { clearSession, completeRedirectSignIn, lastSignInAttempt, loadSession, saveSession, signOut, watchAuth, type User } from './lib/auth';
+import { noteRuntimeEvent } from './lib/bootTiming'; // TEMP_BOOT_LOG
 import { encryptionMarker } from './lib/encryptionMarker';
 import {
   accountDeletedSince,
@@ -109,11 +110,16 @@ function useNow(): Date {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
-    const tick = () => {
+    // TEMP_BOOT_LOG START: remove lastMinute/fromResume/noteRuntimeEvent('now-tick') after iOS diagnosis
+    let lastMinute = Math.floor(Date.now() / 60_000);
+    const tick = (fromResume = false) => {
       const t = new Date();
+      const curMin = Math.floor(t.getTime() / 60_000);
+      if (fromResume && curMin !== lastMinute) noteRuntimeEvent('now-tick');
+      lastMinute = curMin;
       // Skip updating state if we resumed within the same minute so iOS foregrounding doesn't
       // force a full TodayPanel recomputation and re-render for nothing.
-      setNow((prev) => (Math.floor(prev.getTime() / 60_000) === Math.floor(t.getTime() / 60_000) ? prev : t));
+      setNow((prev) => (Math.floor(prev.getTime() / 60_000) === curMin ? prev : t));
       // A few ms past the minute, so a timer that fires early doesn't land just before it.
       timer = setTimeout(tick, 60_000 - (t.getTime() % 60_000) + 5);
     };
@@ -121,13 +127,14 @@ function useNow(): Date {
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
       clearTimeout(timer);
-      tick();
+      tick(true);
     };
     const onPageShow = (e: PageTransitionEvent) => {
       if (!e.persisted) return;
       clearTimeout(timer);
-      tick();
+      tick(true);
     };
+    // TEMP_BOOT_LOG END
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('pageshow', onPageShow);
     return () => {
@@ -436,7 +443,15 @@ export default function App() {
         .catch((e: Error) => {
           if (seq === signInSeq.current) setAuthError({ message: e.message });
         });
+      // TEMP_BOOT_LOG START
+      let lastAuthState = '';
       stopWatching = watchAuth((fbUser) => {
+        const authTag = fbUser ? 'auth:in' : 'auth:out';
+        if (authTag !== lastAuthState) {
+          lastAuthState = authTag;
+          noteRuntimeEvent(authTag);
+        }
+        // TEMP_BOOT_LOG END
         // Signed out outside the app (not by signing out here): lock its data on this device.
         const current = userRef.current;
         if (!fbUser && current?.provider === 'google' && !isSigningOut(current.id)) {

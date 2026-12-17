@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   bootLogCount: vi.fn(() => 2),
   formatBootLog: vi.fn(() => '#2 sample boot log'),
   clearBootLog: vi.fn(),
+  onBootLogUpdate: vi.fn<(cb: () => void) => () => void>(() => () => {}),
 }));
 
 vi.mock('../lib/avatarCache', () => ({
@@ -23,6 +24,7 @@ vi.mock('../lib/bootTiming', () => ({
   bootLogCount: mocks.bootLogCount,
   formatBootLog: mocks.formatBootLog,
   clearBootLog: mocks.clearBootLog,
+  onBootLogUpdate: mocks.onBootLogUpdate,
 }));
 
 import { AccountMenu, Avatar } from './AccountMenu';
@@ -310,13 +312,24 @@ describe('AccountMenu & BootLogPanel', () => {
     });
     expect(createObjectURL).not.toHaveBeenCalled();
 
-    // Clear calls clearBootLog() and refreshes display.
+    // Live updates from a finishing post-resume probe refresh count and open report.
+    const updateCb = mocks.onBootLogUpdate.mock.calls[0]?.[0];
+    expect(updateCb).toBeTypeOf('function');
+    mocks.bootLogCount.mockReturnValue(3);
+    mocks.formatBootLog.mockReturnValue('#3 RESUME(vis) updated');
+    act(() => updateCb?.());
+    expect(toggle.textContent).toContain('Startup log (3)');
+    expect(findAll(container, (n) => hasClass(n, 'account-perf-code'))[0]?.textContent).toBe('#3 RESUME(vis) updated');
+
+    // Clear calls clearBootLog({ keepLogging: true }) so next background reopen still records.
     mocks.bootLogCount.mockReturnValue(0);
-    mocks.formatBootLog.mockReturnValue('Log cleared.');
+    mocks.formatBootLog.mockReturnValue('Log cleared. Next launch or background reopen will appear here.');
     const clearBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Clear')[0]!;
     act(() => clearBtn.fire?.('click'));
-    expect(mocks.clearBootLog).toHaveBeenCalledTimes(1);
-    expect(findAll(container, (n) => hasClass(n, 'account-perf-code'))[0]?.textContent).toBe('Log cleared.');
+    expect(mocks.clearBootLog).toHaveBeenCalledWith({ keepLogging: true });
+    expect(findAll(container, (n) => hasClass(n, 'account-perf-code'))[0]?.textContent).toBe(
+      'Log cleared. Next launch or background reopen will appear here.',
+    );
     expect(toggle.textContent).toContain('Startup log (0)');
   });
 });

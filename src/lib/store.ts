@@ -23,7 +23,7 @@ import {
 import { logsByMed, stampEdit, supplyOnHand, unitsPerDose } from './supply';
 import { accountDeletedSince, checkDeletedElsewhere, deletionMark, holdSession, isAccountDeleted, isSigningOut, pendingWipes } from './session';
 import { loadDeviceKey, type StoredKey } from './keyStore';
-import { noteKeysLoaded, noteMedsLoaded } from './bootTiming'; // TEMP_BOOT_LOG
+import { noteKeysLoaded, noteMedsLoaded, noteRuntimeEvent } from './bootTiming'; // TEMP_BOOT_LOG
 import { encryptionMarker as readEncryptionMarker } from './encryptionMarker';
 import type { SyncHandle, SyncStatus, UnlockedKey } from './sync';
 
@@ -876,11 +876,21 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
           show(EMPTY_DATA);
           if (readyRef.current!.done) readyRef.current = deferred();
         }
+        // TEMP_BOOT_LOG START: restore `onStatus: setSyncStatus` after iOS diagnosis
+        let lastSyncTag = '';
         handle = sync.startSync({
           uid: syncUid,
           getLocal: () => dataRef.current,
           applyRemote,
-          onStatus: setSyncStatus,
+          onStatus: (s) => {
+            const tag = s ? `${s.state}/${s.lock}${s.checkingLocalKey ? ':key' : ''}` : 'none';
+            if (tag !== lastSyncTag) {
+              lastSyncTag = tag;
+              noteRuntimeEvent(`sync:${tag}`);
+            }
+            setSyncStatus(s);
+          },
+          // TEMP_BOOT_LOG END
           onAccountDeleted: () => onAccountDeletedRef.current?.(),
           // Signed out, or deleted in any tab (told or not): nothing more is queued, kept or uploaded.
           isEnded: () => endedFnRef.current(),

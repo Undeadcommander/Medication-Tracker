@@ -1,8 +1,9 @@
 // TEMP_BOOT_LOG: Temporary verbose on-device startup & background-resume diagnostics.
-// Auto-logs every launch + background/resume transition to localStorage so iOS Home Screen PWA
-// blank-screen delays can be diagnosed without DevTools. Zero PII (no emails, UIDs, photo IDs,
-// or medication names/counts). Current launch writes only a tiny ~2 KB key (`medtracker.bootLog.cur`)
-// on hide/resume and folds into the 100-entry history (`medtracker.bootLog`) at most once per launch.
+// Auto-logs BOTH cold launches (`BOOT`) and every iOS background reopen (`RESUME`) as first-class
+// chronological entries in localStorage so iOS Home Screen PWA blank-screen delays can be diagnosed
+// without DevTools. Zero PII (no emails, UIDs, photo IDs, or medication names/counts). Active entry
+// writes only a tiny ~2 KB key (`medtracker.bootLog.cur`), folding older entries into the 100-entry
+// history (`medtracker.bootLog`) asynchronously after the 4s resume probe finishes.
 // To remove cleanly later: grep for `TEMP_BOOT_LOG`, delete bootTiming.ts / bootTiming.test.ts /
 // BootLogPanel.tsx, and run a one-time localStorage.removeItem for the 4 diagnostic keys.
 const BUILD_ID: string = (import.meta.env.VITE_BUILD_ID ?? '').slice(0, 7) || 'dev';
@@ -14,8 +15,17 @@ const LAST_EXIT_KEY = 'medtracker.lastExit';
 const MAX_ENTRIES = 100;
 /** Cap serialized history size (~350 KB, <7% of Safari's 5 MB localStorage) so diagnostics never starve app keys. */
 const MAX_LOG_CHARS = 350_000;
-const MAX_EVENTS = 16;
+const MAX_EVENTS = 20;
+const PINNED_EVENTS = 6;
 const MAX_ERRORS = 5;
+const MAX_STALLS = 6;
+const MAX_RESOURCES = 12;
+const RESUME_COALESCE_MS = 1500;
+const RESUME_PROBE_MS = 4000;
+const HEARTBEAT_MS = 2000;
+const THAW_THRESHOLD_MS = 5000;
+const BLUR_RESUME_MIN_MS = 10_000;
+const BLUR_EVENT_MIN_MS = 2000;
 
 interface BootSeed {
   scriptMs?: number;
@@ -46,6 +56,7 @@ interface SwDiag {
   regActive: string;
   regWaiting: string;
   regInstalling: string;
+  regMs?: number | null;
   navPreload: string;
   caches: string[];
   htmlCached: boolean | null;
@@ -54,6 +65,8 @@ interface SwDiag {
 
 export interface BootEntry {
   id: string;
+  kind?: 'boot' | 'resume';
+  trigger?: string;
   at: string;
   build: string;
   standalone: boolean;
@@ -64,6 +77,7 @@ export interface BootEntry {
   provider: string;
   e2ee: string;
   bgGapSec: number | null;
+  bgMonoSec?: number | null;
   prevExit: string;
   navType: string;
   redirects: number;
@@ -94,6 +108,14 @@ export interface BootEntry {
   mountMs: number | null;
   medsMs: number | null;
   hydrated: boolean | null;
+  t0TickMs?: number | null;
+  raf1Ms?: number | null;
+  raf1WallMs?: number | null;
+  raf2Ms?: number | null;
+  raf2WallMs?: number | null;
+  maxStallMs?: number | null;
+  stalls?: string[];
+  dom?: string[];
   sw: SwDiag | null;
   resources: ResourceSummary[];
   events: string[];
@@ -162,7 +184,49 @@ function readSessionMeta(): { provider: string; e2ee: string } {
   }
 }
 
-function makeEntry(): BootEntry {
+/**
+ * Structural-only DOM snapshot (zero PII, zero text content, zero medication counts).
+ * Pass `measureLayout = false` on the synchronous resume tick (`t0`) to avoid forcing layout before paint.
+ */
+function snapshotDom(measureLayout = true): string {
+  if (typeof document === 'undefined') return 'nodoc';
+  try {
+    const root = document.getElementById?.('root');
+    let screen = 'empty';
+    let rootH = -1;
+    if (root) {
+      if (measureLayout && typeof root.getBoundingClientRect === 'function') {
+        const rect = root.getBoundingClientRect();
+        if (rect && Number.isFinite(rect.height)) rootH = Math.round(rect.height);
+      }
+      const kids = root.childNodes?.length ?? 0;
+      if (kids > 0) {
+        const qs = typeof root.querySelector === 'function' ? (sel: string) => root.querySelector(sel) : () => null;
+        if (qs('#boot-greeting')) screen = 'boot';
+        else if (qs('.signin')) screen = 'signin';
+        else if (qs('.lock-footer')) screen = qs('.sync-note .spinner') ? 'lock-load' : 'lock-gate';
+        else if (qs('.app')) {
+          if (qs('.tile')) screen = 'app+tiles';
+          else if (qs('.sync-note .spinner')) screen = 'loading';
+          else screen = 'app';
+        } else {
+          screen = `other(k=${kids})`;
+        }
+      }
+    }
+    const vis = (document.visibilityState || '-')[0] || '-';
+    const foc = typeof document.hasFocus === 'function' ? (document.hasFocus() ? 'y' : 'n') : '-';
+    if (!measureLayout) return `${screen}(v=${vis},f=${foc})`;
+    const vw = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0;
+    const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 0;
+    const vp = vw > 0 && vh > 0 ? `${vw}x${vh}` : '-';
+    return `${screen}(h=${rootH},vp=${vp},v=${vis},f=${foc})`;
+  } catch {
+    return 'err';
+  }
+}
+
+function makeBootEntry(): BootEntry {
   const seed = readSeed();
   const rawOrigin =
     typeof seed.timeOrigin === 'number' && Number.isFinite(seed.timeOrigin) && seed.timeOrigin > 0
@@ -183,6 +247,7 @@ function makeEntry(): BootEntry {
   }
   return {
     id: `${origin}-${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'boot',
     at: atIso,
     build: BUILD_ID,
     standalone: mode === 'ios-standalone' || mode === 'standalone',
@@ -223,6 +288,9 @@ function makeEntry(): BootEntry {
     mountMs: null,
     medsMs: null,
     hydrated: null,
+    maxStallMs: 0,
+    stalls: [],
+    dom: [],
     sw: null,
     resources: [],
     events: [],
@@ -230,17 +298,140 @@ function makeEntry(): BootEntry {
   };
 }
 
-let current: BootEntry = makeEntry();
+function makeResumeEntry(
+  trigger: string,
+  wall0: number,
+  bgGapSec: number | null,
+  bgMonoSec: number | null,
+  prevHideReason: string,
+): BootEntry {
+  const mode = displayMode();
+  const sess = readSessionMeta();
+  let atIso = '';
+  try {
+    atIso = new Date(wall0).toISOString();
+  } catch {
+    atIso = new Date().toISOString();
+  }
+  return {
+    id: `${wall0}-r-${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'resume',
+    trigger,
+    at: atIso,
+    build: BUILD_ID,
+    standalone: mode === 'ios-standalone' || mode === 'standalone',
+    displayMode: mode,
+    online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+    visAtBoot: typeof document !== 'undefined' ? document.visibilityState : '',
+    ua: shortUa(),
+    provider: sess.provider,
+    e2ee: sess.e2ee,
+    bgGapSec,
+    bgMonoSec,
+    prevExit: prevHideReason || '-',
+    navType: 'resume',
+    redirects: 0,
+    proto: '-',
+    xfer: null,
+    encBytes: null,
+    decBytes: null,
+    swBoot: null,
+    dns: null,
+    tcp: null,
+    tls: null,
+    swWait: null,
+    ttfb: null,
+    htmlDl: null,
+    respEnd: null,
+    domInt: null,
+    dcl: null,
+    loadEnd: null,
+    fcpMs: null,
+    rafMs: null,
+    scriptMs: null,
+    entryMs: null,
+    warmDataMs: null,
+    warmKeysMs: null,
+    keysMs: null,
+    preloadEndMs: null,
+    preloadTimedOut: false,
+    mountMs: null,
+    medsMs: null,
+    hydrated: null,
+    t0TickMs: null,
+    raf1Ms: null,
+    raf1WallMs: null,
+    raf2Ms: null,
+    raf2WallMs: null,
+    maxStallMs: 0,
+    stalls: [],
+    dom: [],
+    sw: null,
+    resources: [],
+    events: [],
+    errors: [],
+  };
+}
+
+let current: BootEntry = makeBootEntry();
+let entryPerfOrigin = 0;
+let hasActiveEntry = true;
+let pendingFold: BootEntry[] = [];
 let hiddenAt = 0;
+let hiddenMono = 0;
+let hiddenReason = '-';
+let blurAt = 0;
+let blurMono = 0;
 let lastHiddenPersistMs = 0;
+let activeResumePerf: number | null = null;
+let resumeProbeActive = false;
+let resumeSeq = 0;
 let dirty = true;
 let foldedPrevious = false;
 let cleared = false;
 let listenersAttached = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushDueAt = 0;
+let foldTimer: ReturnType<typeof setTimeout> | null = null;
+let notifyTimer: ReturnType<typeof setTimeout> | null = null;
+let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let lastBeatWall = 0;
+let lastBeatMono = 0;
 let swProbeStarted = false;
-/** Cached total launch count so AccountMenu renders never re-parse localStorage. */
+/** Cached total entry count so AccountMenu renders never re-parse localStorage. */
 let cachedCount: number | null = null;
+const updateListeners = new Set<() => void>();
+const observedResourceKeys = new Set<string>();
+
+function notifyUpdatesNow(): void {
+  if (notifyTimer !== null) {
+    clearTimeout(notifyTimer);
+    notifyTimer = null;
+  }
+  for (const cb of [...updateListeners]) {
+    try {
+      cb();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Debounced async update notification so open BootLogPanel never runs synchronously during resume t0. */
+function scheduleNotifyUpdates(delayMs = 50): void {
+  if (!updateListeners.size || notifyTimer !== null) return;
+  notifyTimer = setTimeout(() => {
+    notifyTimer = null;
+    notifyUpdatesNow();
+  }, delayMs);
+}
+
+/** Subscribe to log changes while BootLogPanel is mounted so open reports refresh as 4s probes finish. */
+export function onBootLogUpdate(cb: () => void): () => void {
+  updateListeners.add(cb);
+  return () => updateListeners.delete(cb);
+}
 
 /** Delta for optional phases where 0 means "not applicable" (DNS, TCP, TLS, SW boot). */
 function nonzeroDelta(end: number | undefined, start: number | undefined): number | null {
@@ -271,7 +462,49 @@ function resourceLabel(url: string): string {
   }
 }
 
+function toResourceSummary(r: PerformanceResourceTiming, relativeBaseMs: number): ResourceSummary | null {
+  if (typeof r.name !== 'string' || r.name.startsWith('data:') || r.name.startsWith('blob:')) return null;
+  return {
+    name: resourceLabel(r.name),
+    start: Math.round(r.startTime - relativeBaseMs),
+    dur: Math.round(r.duration),
+    ttfb: r.responseStart > 0 ? spanDelta(r.responseStart, r.fetchStart >= 0 ? r.fetchStart : r.startTime) : null,
+    xfer: typeof r.transferSize === 'number' ? r.transferSize : null,
+    proto: r.nextHopProtocol || '-',
+  };
+}
+
+function appendUniqueResource(entry: BootEntry, r: PerformanceResourceTiming, relativeBaseMs: number): void {
+  if (entry.resources.length >= MAX_RESOURCES) return;
+  const item = toResourceSummary(r, relativeBaseMs);
+  if (!item) return;
+  const key = `${item.name}|${item.start}|${item.dur}`;
+  if (observedResourceKeys.has(key)) return;
+  observedResourceKeys.add(key);
+  entry.resources.push(item);
+  dirty = true;
+}
+
+function captureResourcesWindow(entry: BootEntry, windowStartMs: number, windowEndMs: number, relativeBaseMs: number): void {
+  if (typeof performance === 'undefined') return;
+  try {
+    const res = (performance.getEntriesByType?.('resource') ?? []) as PerformanceResourceTiming[];
+    for (const r of res) {
+      if (entry.resources.length >= MAX_RESOURCES) break;
+      if (r.startTime < windowStartMs || r.startTime > windowEndMs) continue;
+      appendUniqueResource(entry, r, relativeBaseMs);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 function capturePerformanceSnapshot(): void {
+  if (!hasActiveEntry) return;
+  if (current.kind === 'resume') {
+    captureResourcesWindow(current, Math.max(0, entryPerfOrigin - 250), entryPerfOrigin + RESUME_PROBE_MS + 500, entryPerfOrigin);
+    return;
+  }
   const seed = readSeed();
   if (current.rafMs === null && typeof seed.rafMs === 'number') current.rafMs = seed.rafMs;
   if (typeof performance === 'undefined') return;
@@ -307,22 +540,7 @@ function capturePerformanceSnapshot(): void {
       /* ignore */
     }
   }
-  try {
-    const res = (performance.getEntriesByType?.('resource') ?? []) as PerformanceResourceTiming[];
-    current.resources = res
-      .filter((r) => r.startTime <= 4000 && typeof r.name === 'string' && !r.name.startsWith('data:') && !r.name.startsWith('blob:'))
-      .slice(0, 12)
-      .map((r) => ({
-        name: resourceLabel(r.name),
-        start: Math.round(r.startTime),
-        dur: Math.round(r.duration),
-        ttfb: r.responseStart > 0 ? spanDelta(r.responseStart, r.fetchStart >= 0 ? r.fetchStart : r.startTime) : null,
-        xfer: typeof r.transferSize === 'number' ? r.transferSize : null,
-        proto: r.nextHopProtocol || '-',
-      }));
-  } catch {
-    /* ignore */
-  }
+  captureResourcesWindow(current, 0, 4000, 0);
 }
 
 function isBootEntry(x: unknown): x is BootEntry {
@@ -373,42 +591,72 @@ function writeHistory(list: BootEntry[]): number {
 }
 
 /**
- * Fold the previous launch's ~2 KB CUR_KEY into the 100-entry history at most once per launch.
- * Subsequent hides/resumes only rewrite the tiny 2 KB CUR_KEY — never parsing or re-serializing 100 entries.
+ * Fold any previous launch's CUR_KEY (once per page load) and any queued in-memory entries from
+ * earlier resumes into LOG_KEY. Normal hide/update writes skip this and only touch the ~2 KB CUR_KEY.
  */
-function foldPreviousIntoHistory(): void {
-  if (foldedPrevious) return;
+function foldIntoHistory(): void {
+  const needPrevFold = !foldedPrevious;
+  const toFold = pendingFold.length ? pendingFold.splice(0) : [];
+  if (!needPrevFold && toFold.length === 0) return;
   foldedPrevious = true;
   try {
-    const prev = readCurEntry();
     const history = readHistory();
-    if (prev && prev.id !== current.id) {
-      const next = history.filter((e) => e.id !== prev.id);
-      next.push(prev);
+    const candidates: BootEntry[] = [];
+    if (needPrevFold) {
+      const prev = readCurEntry();
+      if (prev && (!hasActiveEntry || prev.id !== current.id) && !toFold.some((e) => e.id === prev.id)) {
+        candidates.push(prev);
+      }
+    }
+    for (const e of toFold) {
+      if (!hasActiveEntry || e.id !== current.id) candidates.push(e);
+    }
+    if (candidates.length > 0) {
+      const removeIds = new Set(candidates.map((c) => c.id));
+      const next = history.filter((e) => !removeIds.has(e.id));
+      next.push(...candidates);
       const count = writeHistory(next);
-      cachedCount = Math.min(MAX_ENTRIES, count + 1);
+      cachedCount = Math.min(MAX_ENTRIES, count + (hasActiveEntry ? 1 : 0));
     } else {
-      cachedCount = Math.min(MAX_ENTRIES, history.filter((e) => e.id !== current.id).length + 1);
+      const withoutCur = hasActiveEntry ? history.filter((e) => e.id !== current.id).length : history.length;
+      cachedCount = Math.min(MAX_ENTRIES, withoutCur + (hasActiveEntry ? 1 : 0));
     }
   } catch {
     /* storage unavailable */
   }
 }
 
-/** All recorded launches in chronological order (history + current launch if not cleared). */
+/** All recorded launches and background resumes in chronological order. */
 export function readBootLog(): BootEntry[] {
   const history = readHistory();
   const cur = readCurEntry();
-  const out = cur ? [...history.filter((e) => e.id !== cur.id), cur] : history;
+  const seen = new Set<string>();
+  const out: BootEntry[] = [];
+  const pushUnique = (e: BootEntry | null) => {
+    if (!e || seen.has(e.id)) return;
+    seen.add(e.id);
+    out.push(e);
+  };
+  const curIsCurrent = hasActiveEntry && !cleared && cur?.id === current.id;
+  for (const e of history) pushUnique(e);
+  if (!foldedPrevious && !curIsCurrent) pushUnique(cur);
+  for (const e of pendingFold) pushUnique(e);
+  if (foldedPrevious && !curIsCurrent) pushUnique(cur);
+  if (hasActiveEntry && !cleared) pushUnique(current);
   return out.slice(-MAX_ENTRIES);
 }
 
-/** Persist ONLY the tiny (~2 KB) current launch entry (folding the previous launch once on first write). */
-function saveCurrentEntry(force = false): void {
-  if (cleared && !force) return;
+/** Persist ONLY the tiny (~2 KB) active entry; defers LOG_KEY fold while a 4s resume probe is measuring. */
+function saveCurrentEntry(force = false, allowFold = true, notify = true): void {
+  if (cleared || !hasActiveEntry) return;
   if (!force && !dirty) return;
+  // Never fold LOG_KEY (up to 350 KB) or overwrite CUR_KEY mid-resume-probe unless forced (e.g. hide).
+  if (!force && resumeProbeActive && (pendingFold.length > 0 || !foldedPrevious)) {
+    if (notify) scheduleNotifyUpdates();
+    return;
+  }
   try {
-    foldPreviousIntoHistory();
+    if (allowFold) foldIntoHistory();
     capturePerformanceSnapshot();
     const json = JSON.stringify(current);
     try {
@@ -425,26 +673,115 @@ function saveCurrentEntry(force = false): void {
         }
       }
     }
-    cleared = false;
     dirty = false;
+    if (notify) scheduleNotifyUpdates();
   } catch {
     /* storage unavailable */
   }
 }
 
+/** Schedule a flush without letting a steady stream of events starve an earlier pending flush. */
 function scheduleSave(delayMs = 1500): void {
-  if (cleared) return;
+  if (cleared || !hasActiveEntry) return;
   dirty = true;
-  if (flushTimer !== null) clearTimeout(flushTimer);
+  if (resumeProbeActive) {
+    scheduleNotifyUpdates();
+    return;
+  }
+  const targetDue = Date.now() + delayMs;
+  if (flushTimer !== null) {
+    if (targetDue >= flushDueAt) return;
+    clearTimeout(flushTimer);
+  }
+  flushDueAt = targetDue;
   flushTimer = setTimeout(() => {
     flushTimer = null;
+    flushDueAt = 0;
     saveCurrentEntry();
   }, delayMs);
 }
 
-async function probeServiceWorkerAndCaches(): Promise<void> {
-  if (swProbeStarted || cleared) return;
-  swProbeStarted = true;
+function recordDomSnapshot(target: BootEntry, tag: string, measureLayout = true): void {
+  if (!target.dom) target.dom = [];
+  const snap = snapshotDom(measureLayout);
+  const prev = target.dom.length ? target.dom[target.dom.length - 1] : '';
+  const prevVal = prev.includes('=') ? prev.slice(prev.indexOf('=') + 1) : '';
+  target.dom.push(prevVal === snap ? `${tag}=same` : `${tag}=${snap}`);
+  dirty = true;
+}
+
+function recordStall(target: BootEntry, relMs: number, durMs: number, prefix = ''): void {
+  const rounded = Math.round(durMs);
+  if (rounded < 50) return;
+  target.maxStallMs = Math.max(target.maxStallMs ?? 0, rounded);
+  if (!target.stalls) target.stalls = [];
+  if (target.stalls.length < MAX_STALLS) {
+    target.stalls.push(`${prefix}+${Math.max(0, Math.round(relMs))}ms:${rounded}ms`);
+  }
+  dirty = true;
+}
+
+function stopWatchdog(): void {
+  resumeProbeActive = false;
+  if (watchdogTimer !== null) {
+    clearTimeout(watchdogTimer);
+    watchdogTimer = null;
+  }
+}
+
+/**
+ * Watch for main-thread stalls (>= 80ms overdue on a 100ms tick) and DOM transitions over 4s
+ * during an active resume. Defers history fold + CUR_KEY write until the 4s probe completes so
+ * storage serialization never shows up inside the measured resume window.
+ */
+function startStallWatchdog(target: BootEntry, originPerf: number, originWall: number): void {
+  stopWatchdog();
+  resumeProbeActive = true;
+  const seq = resumeSeq;
+  let lastPerf = nowMs();
+  let lastWall = Date.now();
+  let got1s = false;
+  let got3s = false;
+  const tick = () => {
+    watchdogTimer = null;
+    if (cleared || seq !== resumeSeq || current !== target) {
+      resumeProbeActive = false;
+      return;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      resumeProbeActive = false;
+      return;
+    }
+    const p = nowMs();
+    const w = Date.now();
+    const elapsed = Math.max(0, p - originPerf, w - originWall);
+    const excess = Math.max(p - lastPerf, w - lastWall) - 100;
+    if (excess >= 80) recordStall(target, Math.max(0, lastPerf - originPerf), excess);
+    lastPerf = p;
+    lastWall = w;
+    if (!got1s && elapsed >= 1000) {
+      got1s = true;
+      recordDomSnapshot(target, '1s', true);
+      scheduleNotifyUpdates();
+    }
+    if (!got3s && elapsed >= 3000) {
+      got3s = true;
+      recordDomSnapshot(target, '3s', true);
+      scheduleNotifyUpdates();
+    }
+    if (elapsed < RESUME_PROBE_MS) {
+      watchdogTimer = setTimeout(tick, 100);
+    } else {
+      resumeProbeActive = false;
+      dirty = true;
+      saveCurrentEntry(false, true);
+    }
+  };
+  watchdogTimer = setTimeout(tick, 100);
+}
+
+async function probeServiceWorkerAndCaches(target: BootEntry, includeCaches: boolean): Promise<void> {
+  if (cleared || current !== target) return;
   const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
   const ctrl = sw?.controller;
   const baseUrl = import.meta.env.BASE_URL || '/';
@@ -454,13 +791,16 @@ async function probeServiceWorkerAndCaches(): Promise<void> {
     regActive: '-',
     regWaiting: '-',
     regInstalling: '-',
+    regMs: null,
     navPreload: '-',
     caches: [],
     htmlCached: null,
     shellEntries: null,
   };
   try {
+    const t0 = nowMs();
     const reg = await sw?.getRegistration?.(baseUrl);
+    diag.regMs = Math.max(0, nowMs() - t0);
     if (reg) {
       diag.regActive = reg.active?.state ?? 'none';
       diag.regWaiting = reg.waiting?.state ?? 'none';
@@ -473,55 +813,129 @@ async function probeServiceWorkerAndCaches(): Promise<void> {
   } catch {
     /* ignore */
   }
-  try {
-    if (typeof caches !== 'undefined') {
-      const keys = await caches.keys();
-      const scope = typeof location !== 'undefined' ? new URL(baseUrl, location.href) : null;
-      const scopePath = scope ? scope.pathname.replace(/\/?$/, '/') : '/';
-      const prefix = `dosely-shell-${scopePath}-`;
-      const relevant = keys.filter((k) => k.startsWith(prefix) || k.startsWith(`dosely-avatar-${scopePath}`));
-      diag.caches = relevant.length ? relevant : keys;
-      const shellKey = [...keys].reverse().find((k) => k.startsWith(prefix));
-      if (shellKey) {
-        const c = await caches.open(shellKey);
-        const [hit, all] = await Promise.all([
-          scope ? c.match(scope.href).catch(() => undefined) : Promise.resolve(undefined),
-          c.keys().catch(() => []),
-        ]);
-        diag.htmlCached = Boolean(hit);
-        diag.shellEntries = all.length;
+  if (includeCaches) {
+    try {
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        const scope = typeof location !== 'undefined' ? new URL(baseUrl, location.href) : null;
+        const scopePath = scope ? scope.pathname.replace(/\/?$/, '/') : '/';
+        const prefix = `dosely-shell-${scopePath}-`;
+        const relevant = keys.filter((k) => k.startsWith(prefix) || k.startsWith(`dosely-avatar-${scopePath}`));
+        diag.caches = relevant.length ? relevant : keys;
+        const shellKey = [...keys].reverse().find((k) => k.startsWith(prefix));
+        if (shellKey) {
+          const c = await caches.open(shellKey);
+          const [hit, all] = await Promise.all([
+            scope ? c.match(scope.href).catch(() => undefined) : Promise.resolve(undefined),
+            c.keys().catch(() => []),
+          ]);
+          diag.htmlCached = Boolean(hit);
+          diag.shellEntries = all.length;
+        }
       }
+    } catch {
+      /* ignore */
     }
-  } catch {
-    /* ignore */
   }
-  if (cleared) return;
-  current.sw = diag;
+  if (cleared || current !== target) return;
+  target.sw = diag;
   dirty = true;
-  saveCurrentEntry();
+  if (resumeProbeActive) scheduleNotifyUpdates();
+  else saveCurrentEntry();
 }
 
+/** Keep the first 6 initial boot/resume events pinned and retain a ring of the latest 14 events. */
 function pushEvent(label: string): void {
-  if (cleared) return;
-  if (current.events.length >= MAX_EVENTS) current.events.shift();
+  if (cleared || !hasActiveEntry) return;
+  if (current.events.length >= MAX_EVENTS) {
+    current.events.splice(PINNED_EVENTS, 1);
+  }
   current.events.push(label);
   dirty = true;
 }
 
+/** Record a lightweight zero-PII app milestone (e.g. `idb-reopen`, `sync:synced`, `auth:in`, `now-tick`). */
+export function noteRuntimeEvent(label: string): void {
+  try {
+    if (cleared || !hasActiveEntry) return;
+    const rel = Math.max(0, nowMs() - entryPerfOrigin);
+    const stamp = rel < 10_000 ? `+${rel}ms` : `+${Math.round(rel / 1000)}s`;
+    pushEvent(`${label}@${stamp}`);
+    if (listenersAttached) scheduleSave(800);
+  } catch {
+    /* ignore */
+  }
+}
+
 function pushError(kind: string, msg: string): void {
-  if (cleared || current.errors.length >= MAX_ERRORS) return;
-  const clean = msg.replace(/\S+@\S+\.\S+/g, '[email]').slice(0, 80);
-  current.errors.push(`${kind}@${nowMs()}ms:${clean}`);
+  if (cleared || !hasActiveEntry || current.errors.length >= MAX_ERRORS) return;
+  const clean = msg
+    .replace(/\S+@\S+\.\S+/g, '[email]')
+    .replace(/(?=[A-Za-z0-9_-]{20,})(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{24,}/g, '[id]')
+    .slice(0, 80);
+  const rel = Math.max(0, nowMs() - entryPerfOrigin);
+  current.errors.push(`${kind}@+${rel}ms:${clean}`);
   scheduleSave(400);
 }
 
+function stopHeartbeat(): void {
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function startHeartbeat(): void {
+  if (cleared || typeof window === 'undefined' || heartbeatTimer !== null) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  lastBeatWall = Date.now();
+  lastBeatMono = nowMs();
+  heartbeatTimer = setInterval(() => {
+    if (cleared) {
+      stopHeartbeat();
+      return;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      stopHeartbeat();
+      return;
+    }
+    const prevBeatMono = lastBeatMono;
+    const nowW = Date.now();
+    const nowP = nowMs();
+    const wallDelta = nowW - lastBeatWall;
+    const monoDelta = Math.max(0, nowP - prevBeatMono);
+    lastBeatWall = nowW;
+    lastBeatMono = nowP;
+    if (wallDelta < THAW_THRESHOLD_MS) return;
+    const clockDrift = wallDelta - monoDelta;
+    const bootInFlight = hasActiveEntry && current.kind === 'boot' && current.medsMs === null;
+    const inResumeWindow = resumeProbeActive || (activeResumePerf !== null && nowP - activeResumePerf < RESUME_PROBE_MS + 500);
+    // Only treat as a silent OS process freeze/thaw when wall clock jumped well ahead of monotonic clock
+    // AND we are not mid-boot or mid-resume probe; otherwise it's a long JS main-thread stall on the active entry.
+    if (clockDrift >= THAW_THRESHOLD_MS - HEARTBEAT_MS && !bootInFlight && !inResumeWindow) {
+      startResume('thaw', { wallGapMs: wallDelta, monoGapMs: monoDelta });
+    } else if (hasActiveEntry) {
+      recordStall(current, Math.max(0, prevBeatMono - entryPerfOrigin), Math.max(wallDelta, monoDelta) - HEARTBEAT_MS, 'hb');
+      scheduleSave(400);
+    }
+  }, HEARTBEAT_MS);
+  // Prevent Node/Vitest from hanging on an active interval.
+  (heartbeatTimer as unknown as { unref?: () => void }).unref?.();
+}
+
 function persistHidden(reason: string): void {
+  stopHeartbeat();
+  stopWatchdog();
+  activeResumePerf = null;
+  blurAt = 0;
   if (cleared) return;
   const ts = Date.now();
-  // pagehide and visibilitychange:hidden often fire 1ms apart on navigation/suspension; coalesce so we
-  // write the tiny 2 KB CUR_KEY at most once during iOS's suspension grace period.
-  if (lastHiddenPersistMs > 0 && ts - lastHiddenPersistMs < 250) {
+  const mono = nowMs();
+  // Coalesce back-to-back visibilitychange:hidden + pagehide for the SAME hide (only while hiddenAt > 0,
+  // so a rapid hide -> show -> hide within 250ms never drops the second hide).
+  if (hiddenAt > 0 && lastHiddenPersistMs > 0 && ts - lastHiddenPersistMs < 250) {
     if (reason.startsWith('pagehide')) {
+      hiddenReason = reason;
       try {
         localStorage.setItem(LAST_EXIT_KEY, reason);
       } catch {
@@ -532,18 +946,139 @@ function persistHidden(reason: string): void {
   }
   lastHiddenPersistMs = ts;
   hiddenAt = ts;
+  hiddenMono = mono;
+  hiddenReason = reason;
   try {
     localStorage.setItem(LAST_HIDDEN_KEY, String(ts));
     localStorage.setItem(LAST_EXIT_KEY, reason);
   } catch {
     /* ignore */
   }
-  pushEvent(`${reason}@${Math.round(nowMs() / 1000)}s`);
+  if (!hasActiveEntry) return;
+  const rel = Math.max(0, mono - entryPerfOrigin);
+  pushEvent(`${reason}@+${Math.round(rel / 1000)}s`);
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;
+    flushDueAt = 0;
   }
-  saveCurrentEntry();
+  // Never parse/rewrite the 100-entry LOG_KEY on hide unless an earlier entry is still unfolded.
+  saveCurrentEntry(true, !foldedPrevious || pendingFold.length > 0, false);
+}
+
+/** Start a first-class RESUME entry (or coalesce sibling resume events within 1.5s into breadcrumbs). */
+function startResume(trigger: string, overrideGap?: { wallGapMs: number; monoGapMs: number }): void {
+  if (cleared) return;
+  const perf0 = nowMs();
+  const wall0 = Date.now();
+  // Coalesce pageshow-bf + visibilitychange:visible + focus from the same foregrounding into ONE entry.
+  if (activeResumePerf !== null && perf0 - activeResumePerf < RESUME_COALESCE_MS && hiddenAt === 0) {
+    const rel = Math.max(0, perf0 - activeResumePerf);
+    pushEvent(`${trigger}@+${rel}ms`);
+    startHeartbeat();
+    return;
+  }
+
+  // If the page started hidden/prerendered and this is its first reveal (no hide/blur/thaw seen),
+  // keep the active cold-boot entry intact instead of splitting it into a fake resume.
+  if (!overrideGap && hiddenAt === 0 && blurAt === 0 && hasActiveEntry && current.kind === 'boot') {
+    pushEvent(`first-${trigger}@+${Math.max(0, perf0 - entryPerfOrigin)}ms`);
+    startHeartbeat();
+    return;
+  }
+
+  let bgGapSec: number | null = null;
+  let bgMonoSec: number | null = null;
+  let prevHide = hiddenReason;
+  if (overrideGap) {
+    bgGapSec = Math.max(0, Math.round(overrideGap.wallGapMs / 1000));
+    bgMonoSec = Math.max(0, Math.round(overrideGap.monoGapMs / 1000));
+    prevHide = 'silent-freeze';
+  } else if (hiddenAt > 0) {
+    bgGapSec = Math.max(0, Math.round((wall0 - hiddenAt) / 1000));
+    bgMonoSec = Math.max(0, Math.round((perf0 - hiddenMono) / 1000));
+  } else if (blurAt > 0) {
+    bgGapSec = Math.max(0, Math.round((wall0 - blurAt) / 1000));
+    bgMonoSec = Math.max(0, Math.round((perf0 - blurMono) / 1000));
+    prevHide = 'blur';
+  } else {
+    try {
+      const storedHidden = Number(localStorage.getItem(LAST_HIDDEN_KEY) || '0') || 0;
+      if (storedHidden > 0) bgGapSec = Math.max(0, Math.round((wall0 - storedHidden) / 1000));
+      prevHide = localStorage.getItem(LAST_EXIT_KEY) || prevHide;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  hiddenAt = 0;
+  hiddenMono = 0;
+  blurAt = 0;
+  blurMono = 0;
+  activeResumePerf = perf0;
+  resumeSeq++;
+  const seq = resumeSeq;
+
+  // Queue the previous active entry for post-probe folding (zero synchronous localStorage writes on resume!).
+  if (hasActiveEntry) {
+    capturePerformanceSnapshot();
+    pendingFold.push(current);
+  }
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    flushDueAt = 0;
+  }
+
+  const entry = makeResumeEntry(trigger, wall0, bgGapSec, bgMonoSec, prevHide);
+  current = entry;
+  entryPerfOrigin = perf0;
+  hasActiveEntry = true;
+  observedResourceKeys.clear();
+  dirty = true;
+  if (cachedCount !== null) cachedCount = Math.min(MAX_ENTRIES, cachedCount + 1);
+  pushEvent(`${trigger}@+0ms`);
+  // Non-layout DOM check at t0 (avoids forced reflow before first resume frame).
+  recordDomSnapshot(entry, 't0', false);
+
+  // Measure macrotask lag (detects synchronous visibilitychange/focus handlers or microtask storms).
+  setTimeout(() => {
+    if (cleared || seq !== resumeSeq || current !== entry) return;
+    entry.t0TickMs = Math.max(0, nowMs() - perf0);
+    dirty = true;
+  }, 0);
+
+  // Measure 1st and 2nd animation frames (paint + compositor handoff) in both perf and wall clocks.
+  const afterPaint = () => {
+    if (cleared || seq !== resumeSeq || current !== entry) return;
+    recordDomSnapshot(entry, 'paint', true);
+    scheduleNotifyUpdates(50);
+    // Re-probe SW health asynchronously after paint so we detect iOS SW eviction without delaying paint.
+    setTimeout(() => {
+      if (cleared || seq !== resumeSeq || current !== entry) return;
+      void probeServiceWorkerAndCaches(entry, false);
+    }, 150);
+  };
+
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (cleared || seq !== resumeSeq || current !== entry) return;
+      entry.raf1Ms = Math.max(0, nowMs() - perf0);
+      entry.raf1WallMs = Math.max(0, Date.now() - wall0);
+      dirty = true;
+      requestAnimationFrame(() => {
+        if (cleared || seq !== resumeSeq || current !== entry) return;
+        entry.raf2Ms = Math.max(0, nowMs() - perf0);
+        entry.raf2WallMs = Math.max(0, Date.now() - wall0);
+        afterPaint();
+      });
+    });
+  } else {
+    afterPaint();
+  }
+
+  startStallWatchdog(entry, perf0, wall0);
+  startHeartbeat();
 }
 
 function observeWarmHandles(): void {
@@ -552,7 +1087,7 @@ function observeWarmHandles(): void {
   if (!warm) return;
   void warm.data?.promise?.then(
     () => {
-      if (current.warmDataMs === null) {
+      if (current.kind === 'boot' && current.warmDataMs === null) {
         current.warmDataMs = nowMs();
         dirty = true;
       }
@@ -561,7 +1096,7 @@ function observeWarmHandles(): void {
   );
   void warm.keys?.promise?.then(
     () => {
-      if (current.warmKeysMs === null) {
+      if (current.kind === 'boot' && current.warmKeysMs === null) {
         current.warmKeysMs = nowMs();
         dirty = true;
       }
@@ -570,30 +1105,67 @@ function observeWarmHandles(): void {
   );
 }
 
-function observePaint(): void {
+function observePerformance(): void {
   if (typeof performance !== 'undefined') {
     try {
       const existing = performance.getEntriesByName?.('first-contentful-paint')[0];
-      if (existing) {
+      if (existing && current.kind === 'boot') {
         current.fcpMs = Math.round(existing.startTime);
-        return;
       }
     } catch {
       /* ignore */
     }
   }
   if (typeof PerformanceObserver === 'undefined') return;
-  try {
-    const po = new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) {
-        if (entry.name === 'first-contentful-paint' && current.fcpMs === null) {
-          current.fcpMs = Math.round(entry.startTime);
-          dirty = true;
-          po.disconnect();
+  const supported = (PerformanceObserver as unknown as { supportedEntryTypes?: string[] }).supportedEntryTypes;
+  if (current.kind === 'boot' && current.fcpMs === null) {
+    try {
+      const po = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          if (entry.name === 'first-contentful-paint' && current.kind === 'boot' && current.fcpMs === null) {
+            current.fcpMs = Math.round(entry.startTime);
+            dirty = true;
+            po.disconnect();
+          }
         }
-      }
-    });
-    po.observe({ type: 'paint', buffered: true });
+      });
+      po.observe({ type: 'paint', buffered: true });
+    } catch {
+      /* ignore */
+    }
+  }
+  // Observe Long Tasks (>= 50ms) where supported (Safari 17+, Chromium) for both boot & resume windows.
+  try {
+    if (!supported || supported.includes('longtask')) {
+      const lt = new PerformanceObserver((list) => {
+        if (cleared || !hasActiveEntry) return;
+        for (const e of list.getEntries()) {
+          const rel = Math.round(e.startTime - entryPerfOrigin);
+          if (rel >= -50 && rel <= RESUME_PROBE_MS + 1000 && e.duration >= 50) {
+            recordStall(current, Math.max(0, rel), e.duration, 'lt');
+          }
+        }
+      });
+      lt.observe({ type: 'longtask', buffered: true });
+    }
+  } catch {
+    /* unsupported on older WebKit */
+  }
+  // Stream post-resume resources live so Safari's 250-entry Resource Timing buffer cap never drops resume fetches.
+  try {
+    if (!supported || supported.includes('resource')) {
+      const ro = new PerformanceObserver((list) => {
+        if (cleared || !hasActiveEntry || current.kind !== 'resume' || !resumeProbeActive) return;
+        const winStart = Math.max(0, entryPerfOrigin - 250);
+        const winEnd = entryPerfOrigin + RESUME_PROBE_MS + 500;
+        for (const e of list.getEntries() as PerformanceResourceTiming[]) {
+          if (e.startTime >= winStart && e.startTime <= winEnd) {
+            appendUniqueResource(current, e, entryPerfOrigin);
+          }
+        }
+      });
+      ro.observe({ type: 'resource', buffered: false });
+    }
   } catch {
     /* ignore */
   }
@@ -603,36 +1175,65 @@ function attachLifecycleListeners(): void {
   if (listenersAttached || typeof window === 'undefined' || typeof document === 'undefined') return;
   listenersAttached = true;
   observeWarmHandles();
-  observePaint();
-  const recordResume = (kind: string) => {
-    if (cleared) return;
-    const t0 = nowMs();
-    const gap = hiddenAt > 0 ? Math.max(0, Math.round((Date.now() - hiddenAt) / 1000)) : null;
-    hiddenAt = 0;
-    const rootKids = document.getElementById?.('root')?.childNodes?.length ?? -1;
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
-        const paint = Math.max(0, nowMs() - t0);
-        pushEvent(`${kind}@${Math.round(t0 / 1000)}s(gap=${gap ?? '-'}s,raf=${paint}ms,kids=${rootKids})`);
-        scheduleSave(400);
-      });
-    } else {
-      pushEvent(`${kind}@${Math.round(t0 / 1000)}s(gap=${gap ?? '-'}s,kids=${rootKids})`);
-      scheduleSave(400);
-    }
-  };
+  observePerformance();
+  startHeartbeat();
+
+  // Fold any prior launch quietly after initial paint so later hides don't touch the 100-entry history.
+  foldTimer = setTimeout(() => {
+    foldTimer = null;
+    if (!cleared && hasActiveEntry && !resumeProbeActive) foldIntoHistory();
+  }, 600);
+
   document.addEventListener?.('visibilitychange', () => {
     if (document.visibilityState === 'hidden') persistHidden('hide');
-    else if (document.visibilityState === 'visible') recordResume('vis');
+    else if (document.visibilityState === 'visible') startResume('vis');
   });
   window.addEventListener?.('pagehide', (e: Event) => {
     persistHidden((e as PageTransitionEvent).persisted ? 'pagehide-bf' : 'pagehide');
   });
   window.addEventListener?.('pageshow', (e: Event) => {
-    if ((e as PageTransitionEvent).persisted) recordResume('pageshow-bf');
+    const persisted = Boolean((e as PageTransitionEvent).persisted);
+    if (persisted) startResume('pageshow-bf');
+    else if (hiddenAt > 0) startResume('pageshow');
   });
+  // Page Lifecycle `resume` event (fires on browsers supporting freeze/resume).
+  document.addEventListener?.('resume', () => startResume('resume'));
+  window.addEventListener?.('blur', () => {
+    if (cleared) return;
+    blurAt = Date.now();
+    blurMono = nowMs();
+  });
+  window.addEventListener?.('focus', () => {
+    if (cleared) return;
+    if (hiddenAt > 0) {
+      startResume('focus');
+    } else if (activeResumePerf !== null && nowMs() - activeResumePerf < RESUME_COALESCE_MS) {
+      startResume('focus');
+    } else if (blurAt > 0) {
+      const blurGap = Date.now() - blurAt;
+      if (blurGap >= BLUR_RESUME_MIN_MS) {
+        startResume('focus-blur');
+      } else {
+        blurAt = 0;
+        blurMono = 0;
+        if (blurGap >= BLUR_EVENT_MIN_MS) noteRuntimeEvent(`focus-blur:${Math.round(blurGap / 1000)}s`);
+        startHeartbeat();
+      }
+    } else {
+      startHeartbeat();
+    }
+  });
+  window.addEventListener?.('online', () => noteRuntimeEvent('online'));
+  window.addEventListener?.('offline', () => noteRuntimeEvent('offline'));
+
+  const bootEntry = current;
   window.addEventListener?.('load', () => {
-    setTimeout(() => void probeServiceWorkerAndCaches(), 1500);
+    setTimeout(() => {
+      if (!swProbeStarted && !cleared && current === bootEntry) {
+        swProbeStarted = true;
+        void probeServiceWorkerAndCaches(bootEntry, true);
+      }
+    }, 1500);
   });
   window.addEventListener?.('error', (e: Event) => {
     const msg = (e as ErrorEvent).message || 'error';
@@ -642,21 +1243,27 @@ function attachLifecycleListeners(): void {
     const reason = (e as PromiseRejectionEvent).reason;
     pushError('rej', reason instanceof Error ? reason.message : String(reason ?? 'rejected'));
   });
-  // Single consolidated post-boot save + SW/cache probe (also covers cases where load already fired).
+  // Consolidated post-boot save + SW/cache probe (also covers cases where load already fired).
   setTimeout(() => {
-    if (cleared) return;
-    if (!swProbeStarted) void probeServiceWorkerAndCaches();
-    else saveCurrentEntry();
+    if (cleared || current !== bootEntry) return;
+    if (!bootEntry.dom || !bootEntry.dom.some((d) => d.startsWith('2s='))) recordDomSnapshot(bootEntry, '2s', true);
+    if (!swProbeStarted) {
+      swProbeStarted = true;
+      void probeServiceWorkerAndCaches(bootEntry, true);
+    } else {
+      saveCurrentEntry();
+    }
   }, 2000);
+
   const w = window as unknown as { __doselyBootLog?: () => string; __doselyClearBootLog?: () => void };
   w.__doselyBootLog = formatBootLog;
-  w.__doselyClearBootLog = clearBootLog;
+  w.__doselyClearBootLog = () => clearBootLog({ keepLogging: true });
 }
 
 export function noteMainStart(): void {
   try {
     attachLifecycleListeners();
-    if (current.entryMs === null) {
+    if (current.kind === 'boot' && current.entryMs === null) {
       current.entryMs = nowMs();
       dirty = true;
     }
@@ -667,7 +1274,7 @@ export function noteMainStart(): void {
 
 export function noteKeysLoaded(): void {
   try {
-    if (current.keysMs === null) {
+    if (current.kind === 'boot' && current.keysMs === null) {
       current.keysMs = nowMs();
       dirty = true;
     }
@@ -678,7 +1285,7 @@ export function noteKeysLoaded(): void {
 
 export function notePreloadDone(timedOut: boolean): void {
   try {
-    if (current.preloadEndMs === null) {
+    if (current.kind === 'boot' && current.preloadEndMs === null) {
       current.preloadEndMs = nowMs();
       current.preloadTimedOut = timedOut;
       dirty = true;
@@ -690,8 +1297,9 @@ export function notePreloadDone(timedOut: boolean): void {
 
 export function noteReactMount(): void {
   try {
-    if (current.mountMs === null) {
+    if (current.kind === 'boot' && current.mountMs === null) {
       current.mountMs = nowMs();
+      recordDomSnapshot(current, 'mount', true);
       dirty = true;
     }
   } catch {
@@ -701,30 +1309,53 @@ export function noteReactMount(): void {
 
 export function noteMedsLoaded(hydrated: boolean): void {
   try {
-    if (current.hydrated === null) current.hydrated = hydrated;
-    if (current.medsMs === null) {
-      current.medsMs = nowMs();
-      dirty = true;
-      // Ensure slow launches (>2s) still persist medsMs promptly into the small CUR_KEY.
-      if (listenersAttached) scheduleSave(400);
+    if (current.kind === 'boot') {
+      if (current.hydrated === null) current.hydrated = hydrated;
+      if (current.medsMs === null) {
+        current.medsMs = nowMs();
+        recordDomSnapshot(current, 'meds', true);
+        dirty = true;
+        // Ensure slow launches (>2s) still persist medsMs promptly into the small CUR_KEY.
+        if (listenersAttached) scheduleSave(400);
+      }
     }
   } catch {
     /* ignore */
   }
 }
 
-/** Remove every diagnostic key from this device and stop persisting this session's pre-clear data. */
-export function clearBootLog(): void {
-  cleared = true;
+/**
+ * Remove every diagnostic key from this device.
+ * - Default (`keepLogging: false`, used by sign-out / account deletion / wipe): latches `cleared = true`
+ *   permanently for this session so zero post-wipe data can be written back, even if Clear is clicked later.
+ * - `keepLogging: true` (used ONLY by the manual Clear button in BootLogPanel): wipes stored logs
+ *   cleanly while keeping resume listeners armed (unless a privacy wipe already occurred).
+ */
+export function clearBootLog(opts?: { keepLogging?: boolean }): void {
+  const keepLogging = Boolean(opts?.keepLogging);
+  // A privacy wipe (`keepLogging: false`) is one-way for the rest of this session and cannot be undone by manual Clear.
+  cleared = cleared || !keepLogging;
+  hasActiveEntry = false;
+  pendingFold = [];
+  observedResourceKeys.clear();
   foldedPrevious = true;
   dirty = false;
   cachedCount = 0;
+  activeResumePerf = null;
+  resumeSeq++;
   current.provider = 'none';
   current.e2ee = '-';
+  stopWatchdog();
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;
+    flushDueAt = 0;
   }
+  if (foldTimer !== null) {
+    clearTimeout(foldTimer);
+    foldTimer = null;
+  }
+  if (cleared) stopHeartbeat();
   try {
     localStorage.removeItem(LOG_KEY);
     localStorage.removeItem(CUR_KEY);
@@ -733,6 +1364,7 @@ export function clearBootLog(): void {
   } catch {
     /* ignore */
   }
+  scheduleNotifyUpdates(0);
 }
 
 const fmtMs = (v: number | null | undefined) => (typeof v === 'number' && Number.isFinite(v) ? `${v}ms` : '-');
@@ -740,25 +1372,51 @@ const fmtBytes = (n: number | null | undefined) =>
   typeof n !== 'number' || !Number.isFinite(n) ? '-' : n === 0 ? '0B' : n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`;
 
 function formatEntry(e: BootEntry, index: number, total: number): string {
-  const lines = [
-    `#${total - index} ${e.at || '-'} | ${e.build || '-'} | ${e.displayMode || '-'} | ${e.ua || '-'}`,
-    `  env: online=${e.online ? 'y' : 'n'} vis=${e.visAtBoot || '-'} acct=${e.provider || '-'}(e2ee:${e.e2ee || '-'}) bg=${typeof e.bgGapSec === 'number' ? `${e.bgGapSec}s` : 'fresh'} prevExit=${e.prevExit || '-'}`,
-    `  nav(${e.navType || '-'}, redir=${e.redirects ?? 0}): proto=${e.proto || '-'} xfer=${fmtBytes(e.xfer)} enc=${fmtBytes(e.encBytes)} dec=${fmtBytes(e.decBytes)}`,
-    `  net: swBoot=${fmtMs(e.swBoot)} dns=${fmtMs(e.dns)} tcp=${fmtMs(e.tcp)} tls=${fmtMs(e.tls)} swWait=${fmtMs(e.swWait)} ttfb=${fmtMs(e.ttfb)} dl=${fmtMs(e.htmlDl)} respEnd=${fmtMs(e.respEnd)} dom=${fmtMs(e.domInt)} dcl=${fmtMs(e.dcl)} load=${fmtMs(e.loadEnd)}`,
-    `  paint: fcp=${fmtMs(e.fcpMs)} raf=${fmtMs(e.rafMs)} script=${fmtMs(e.scriptMs)} entry=${fmtMs(e.entryMs)}`,
-    `  load: warmData=${fmtMs(e.warmDataMs)} warmKeys=${fmtMs(e.warmKeysMs)} keys=${fmtMs(e.keysMs)} preload=${fmtMs(e.preloadEndMs)}${e.preloadTimedOut ? '(TIMEOUT)' : ''} mount=${fmtMs(e.mountMs)} meds=${fmtMs(e.medsMs)} hydrated=${e.hydrated === null || e.hydrated === undefined ? '-' : e.hydrated ? 'y' : 'n'}`,
+  const isResume = e.kind === 'resume';
+  const kindTag = isResume ? `RESUME(${e.trigger || 'vis'})` : `BOOT(${e.navType || '-'})`;
+  const lines: string[] = [
+    `#${total - index} ${e.at || '-'} | ${kindTag} | ${e.build || '-'} | ${e.displayMode || '-'} | ${e.ua || '-'}`,
   ];
-  if (e.sw && typeof e.sw === 'object') {
-    const cachesList = Array.isArray(e.sw.caches) ? e.sw.caches.join(',') : '';
+  if (isResume) {
+    const bgWall = typeof e.bgGapSec === 'number' ? `${e.bgGapSec}s` : '-';
+    const bgMono = typeof e.bgMonoSec === 'number' ? `${e.bgMonoSec}s` : '-';
     lines.push(
-      `  sw: ctrl=${e.sw.ctrl || '-'}(api=${e.sw.ctrlHasApi ? 'y' : 'n'}) reg=${e.sw.regActive || '-'}/${e.sw.regWaiting || '-'}/${e.sw.regInstalling || '-'} preload=${e.sw.navPreload || '-'} htmlCached=${e.sw.htmlCached === null || e.sw.htmlCached === undefined ? '-' : e.sw.htmlCached ? 'y' : 'n'}(${e.sw.shellEntries ?? '-'}) caches=[${cachesList}]`,
+      `  env: online=${e.online ? 'y' : 'n'} acct=${e.provider || '-'}(e2ee:${e.e2ee || '-'}) bgWall=${bgWall} bgMono=${bgMono} prevHide=${e.prevExit || '-'}`,
+    );
+    const raf1 = `${fmtMs(e.raf1Ms)}(w:${fmtMs(e.raf1WallMs)})`;
+    const raf2 = `${fmtMs(e.raf2Ms)}(w:${fmtMs(e.raf2WallMs)})`;
+    const stallTail = Array.isArray(e.stalls) && e.stalls.length ? ` stalls=[${e.stalls.join(', ')}]` : '';
+    lines.push(`  resume: t0Tick=${fmtMs(e.t0TickMs)} raf1=${raf1} raf2=${raf2} maxStall=${fmtMs(e.maxStallMs)}${stallTail}`);
+  } else {
+    const stallTail =
+      typeof e.maxStallMs === 'number' && e.maxStallMs > 0
+        ? ` maxStall=${e.maxStallMs}ms${Array.isArray(e.stalls) && e.stalls.length ? `[${e.stalls.join(',')}]` : ''}`
+        : '';
+    lines.push(
+      `  env: online=${e.online ? 'y' : 'n'} vis=${e.visAtBoot || '-'} acct=${e.provider || '-'}(e2ee:${e.e2ee || '-'}) bg=${typeof e.bgGapSec === 'number' ? `${e.bgGapSec}s` : 'fresh'} prevExit=${e.prevExit || '-'}`,
+      `  nav(${e.navType || '-'}, redir=${e.redirects ?? 0}): proto=${e.proto || '-'} xfer=${fmtBytes(e.xfer)} enc=${fmtBytes(e.encBytes)} dec=${fmtBytes(e.decBytes)}`,
+      `  net: swBoot=${fmtMs(e.swBoot)} dns=${fmtMs(e.dns)} tcp=${fmtMs(e.tcp)} tls=${fmtMs(e.tls)} swWait=${fmtMs(e.swWait)} ttfb=${fmtMs(e.ttfb)} dl=${fmtMs(e.htmlDl)} respEnd=${fmtMs(e.respEnd)} dom=${fmtMs(e.domInt)} dcl=${fmtMs(e.dcl)} load=${fmtMs(e.loadEnd)}`,
+      `  paint: fcp=${fmtMs(e.fcpMs)} raf=${fmtMs(e.rafMs)} script=${fmtMs(e.scriptMs)} entry=${fmtMs(e.entryMs)}${stallTail}`,
+      `  load: warmData=${fmtMs(e.warmDataMs)} warmKeys=${fmtMs(e.warmKeysMs)} keys=${fmtMs(e.keysMs)} preload=${fmtMs(e.preloadEndMs)}${e.preloadTimedOut ? '(TIMEOUT)' : ''} mount=${fmtMs(e.mountMs)} meds=${fmtMs(e.medsMs)} hydrated=${e.hydrated === null || e.hydrated === undefined ? '-' : e.hydrated ? 'y' : 'n'}`,
+    );
+  }
+  if (Array.isArray(e.dom) && e.dom.length) {
+    lines.push(`  dom: ${e.dom.join(' ')}`);
+  }
+  if (e.sw && typeof e.sw === 'object') {
+    const cachesList = Array.isArray(e.sw.caches) && e.sw.caches.length ? ` caches=[${e.sw.caches.join(',')}]` : '';
+    const htmlPart =
+      e.sw.htmlCached === null || e.sw.htmlCached === undefined ? '' : ` htmlCached=${e.sw.htmlCached ? 'y' : 'n'}(${e.sw.shellEntries ?? '-'})`;
+    const regMsPart = typeof e.sw.regMs === 'number' ? ` regMs=${e.sw.regMs}ms` : '';
+    lines.push(
+      `  sw: ctrl=${e.sw.ctrl || '-'}(api=${e.sw.ctrlHasApi ? 'y' : 'n'}) reg=${e.sw.regActive || '-'}/${e.sw.regWaiting || '-'}/${e.sw.regInstalling || '-'}${regMsPart} preload=${e.sw.navPreload || '-'}${htmlPart}${cachesList}`,
     );
   }
   if (Array.isArray(e.resources) && e.resources.length) {
     lines.push(
       `  res: ${e.resources
         .filter((r) => r && typeof r === 'object')
-        .map((r) => `${r.name || '-'}@${r.start ?? 0}+${r.dur ?? 0}ms(${fmtBytes(r.xfer)},${r.proto || '-'})`)
+        .map((r) => `${r.name || '-'}@${r.start >= 0 ? `+${r.start}` : r.start}+${r.dur ?? 0}ms(${fmtBytes(r.xfer)},${r.proto || '-'})`)
         .join(', ')}`,
     );
   }
@@ -767,25 +1425,27 @@ function formatEntry(e: BootEntry, index: number, total: number): string {
   return lines.join('\n');
 }
 
-/** Number of recorded launches (cached in memory so AccountMenu renders never re-parse localStorage). */
+/** Number of recorded launches & background resumes (cached in memory so AccountMenu renders never re-parse localStorage). */
 export function bootLogCount(): number {
   if (cachedCount !== null) return cachedCount;
   try {
     const entries = readBootLog();
-    const hasCurrent = !cleared && !entries.some((e) => e.id === current.id);
-    cachedCount = Math.min(MAX_ENTRIES, entries.length + (hasCurrent ? 1 : 0));
+    cachedCount = Math.min(MAX_ENTRIES, entries.length);
     return cachedCount;
   } catch {
-    return cleared ? 0 : 1;
+    return cleared || !hasActiveEntry ? 0 : 1;
   }
 }
 
-/** Return the full verbose multi-launch log (newest first); flushes current launch unless cleared. */
+/** Read-only formatter for the full chronological log (newest first); never writes to localStorage. */
 export function formatBootLog(): string {
   try {
-    if (!cleared) saveCurrentEntry(true);
+    if (!cleared && hasActiveEntry) capturePerformanceSnapshot();
     const entries = readBootLog();
-    if (!entries.length) return cleared ? 'Log cleared.' : formatEntry(current, 0, 1);
+    if (!entries.length) {
+      if (cleared) return 'Log cleared.';
+      return hasActiveEntry ? formatEntry(current, 0, 1) : 'Log cleared. Next launch or background reopen will appear here.';
+    }
     const newestFirst = [...entries].reverse();
     return newestFirst.map((e, i) => formatEntry(e, i, newestFirst.length)).join('\n\n');
   } catch {
@@ -795,15 +1455,34 @@ export function formatBootLog(): string {
 
 /** Reset module state for unit tests. */
 export function _resetBootTimingForTest(): void {
+  stopHeartbeat();
+  stopWatchdog();
   if (flushTimer !== null) clearTimeout(flushTimer);
+  if (foldTimer !== null) clearTimeout(foldTimer);
+  if (notifyTimer !== null) clearTimeout(notifyTimer);
   flushTimer = null;
+  flushDueAt = 0;
+  foldTimer = null;
+  notifyTimer = null;
   hiddenAt = 0;
+  hiddenMono = 0;
+  hiddenReason = '-';
+  blurAt = 0;
+  blurMono = 0;
   lastHiddenPersistMs = 0;
+  activeResumePerf = null;
+  resumeProbeActive = false;
+  resumeSeq = 0;
+  pendingFold = [];
+  observedResourceKeys.clear();
+  hasActiveEntry = true;
+  entryPerfOrigin = 0;
   dirty = true;
   foldedPrevious = false;
   cleared = false;
   listenersAttached = false;
   swProbeStarted = false;
   cachedCount = null;
-  current = makeEntry();
+  updateListeners.clear();
+  current = makeBootEntry();
 }

@@ -1,7 +1,7 @@
 // TEMP_BOOT_LOG: Temporary standalone startup-log viewer rendered inside AccountMenu.
 // Delete this file (and its 1-line import/JSX in AccountMenu.tsx) after iOS startup diagnosis.
 import { useEffect, useRef, useState } from 'react';
-import { bootLogCount, clearBootLog, formatBootLog } from '../lib/bootTiming';
+import { bootLogCount, clearBootLog, formatBootLog, onBootLogUpdate } from '../lib/bootTiming';
 
 export function BootLogPanel() {
   const [perfReport, setPerfReport] = useState<string | null>(null);
@@ -10,12 +10,19 @@ export function BootLogPanel() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sharingRef = useRef(false);
 
-  useEffect(
-    () => () => {
+  const openRef = useRef(false);
+  openRef.current = perfReport !== null;
+
+  useEffect(() => {
+    const off = onBootLogUpdate(() => {
+      setCount(bootLogCount());
+      if (openRef.current) setPerfReport(formatBootLog());
+    });
+    return () => {
+      off();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const togglePerf = () => {
     setCopied(false);
@@ -29,7 +36,7 @@ export function BootLogPanel() {
   };
 
   const clearPerf = () => {
-    clearBootLog();
+    clearBootLog({ keepLogging: true });
     setCopied(false);
     setCount(bootLogCount());
     setPerfReport(formatBootLog());
