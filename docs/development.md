@@ -4,7 +4,7 @@ Running, deploying and the technical details of sync, encryption and reminders. 
 
 ## Running it
 
-Requires Node.js 20+.
+Requires Node.js 24.12 or newer (the Firebase packages need it; production builds with Node 24).
 
 ```bash
 npm install

@@ -542,7 +542,7 @@ export function describeKeyError(e: unknown): string {
   const code = (e as { code?: string })?.code ?? '';
   if (code === 'unavailable' || code === 'deadline-exceeded') return new SyncCryptoError('offline').message;
   if (code === 'permission-denied') {
-    return "The cloud refused to save the encryption settings. The Firestore security rules may need updating (see the README).";
+    return "The cloud refused to save the encryption settings. The Firestore security rules may need updating (see docs/development.md).";
   }
   return 'Something went wrong. Please try again.';
 }

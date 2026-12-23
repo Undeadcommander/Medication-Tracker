@@ -211,7 +211,7 @@ export function SignInScreen({ onSignIn, initialError = null, notice = null, wai
           </button>
         ) : (
           <div className="alert alert-warning" role="note">
-            Google sign-in isn't configured yet. Add your Firebase settings to <code>.env</code> (see README).
+            Google sign-in isn't configured yet. Add your Firebase settings to <code>.env</code> (see docs/development.md).
           </div>
         )}
 

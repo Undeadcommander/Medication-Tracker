@@ -1,5 +1,5 @@
 {
-  // Dosely reminder server on Cloudflare Workers (free plan). See README.md → "Reminder server".
+  // Dosely reminder server on Cloudflare Workers (free plan). See docs/development.md → "Push notifications".
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "dosely-push",
   "main": "src/index.ts",
