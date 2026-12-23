@@ -11,7 +11,7 @@ npm install
 npm run dev               # web app on http://localhost:5173, push server on :8787
 ```
 
-Other scripts: `npm test` (Vitest), `npm run typecheck`, `npm run build` (outputs `dist/`), and `npm start` (one server on `$PORT` that serves `dist/` and the `/api` push endpoints).
+Other scripts: `npm test` (Vitest), `npm run typecheck`, `npm run build` (outputs `dist/`), and `npm start` (one server on `$PORT` that serves `dist/` and the `/api` push endpoints). The build fails when the startup download passes its size limit (`startupSizeLimit` in [`vite.config.ts`](../vite.config.ts)): load code the first screen does not need with `import()`, and raise the limit only on purpose.
 
 ### Deployment (Cloudflare Pages)
 

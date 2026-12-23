@@ -7,6 +7,7 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 // Explicit extension and import attributes keep this config loadable by Vite's native config loader.
 import { renderHeaders } from './scripts/cloudflareHeaders.ts';
+import { startupSizeLimit } from './scripts/startupSize.ts';
 import firebaseConfig from './src/firebase-config.json' with { type: 'json' };
 
 // Cloudflare Pages builds expose the commit as CF_PAGES_COMMIT_SHA; the sign-in screen shows it as
@@ -26,7 +27,7 @@ if (!process.env.VITE_BUILD_ID && process.env.CF_PAGES_COMMIT_SHA) process.env.V
 function instantStartupPlugin(): Plugin {
   let outDir = 'dist';
   let publicDir = 'public';
-  let shouldWrite = true;
+  let written = false;
   let apiBase: string | undefined;
   let firebaseAuthDomain = firebaseConfig.authDomain;
   let precacheAssets: string[] = [];
@@ -52,7 +53,6 @@ function instantStartupPlugin(): Plugin {
     configResolved(config) {
       outDir = resolve(config.root, config.build.outDir);
       publicDir = config.publicDir;
-      shouldWrite = config.build.write !== false;
       apiBase = config.env.VITE_API_BASE;
       // Same override rule as src/lib/auth.ts, so a build with another Firebase project can frame its sign-in iframe.
       firebaseAuthDomain = String(config.env.VITE_FIREBASE_AUTH_DOMAIN ?? '').trim() || firebaseConfig.authDomain;
@@ -112,8 +112,15 @@ function instantStartupPlugin(): Plugin {
       precacheAssets = [...assets];
       precacheVersion = hash.digest('hex').slice(0, 12);
     },
+    buildStart() {
+      written = false;
+    },
+    writeBundle() {
+      written = true;
+    },
     closeBundle() {
-      if (!shouldWrite) return;
+      // Also runs after a failed build, where a missing dist/index.html would hide the real error.
+      if (!written) return;
       const templatePath = resolve(publicDir, 'sw.js');
       const swPath = resolve(outDir, 'sw.js');
       const src = readFileSync(templatePath, 'utf8');
@@ -141,7 +148,7 @@ function instantStartupPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), instantStartupPlugin()],
+  plugins: [react(), instantStartupPlugin(), startupSizeLimit(112)],
   // Firebase/Firestore is a lazily loaded chunk (~580 kB, signed-in users only), and so is the passphrase
   // strength checker (zxcvbn and its dictionaries, ~1.7 MB, fetched only when a passphrase is chosen).
   build: { chunkSizeWarningLimit: 1800 },
