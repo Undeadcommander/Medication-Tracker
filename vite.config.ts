@@ -7,6 +7,7 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 // Explicit extension and import attributes keep this config loadable by Vite's native config loader.
 import { renderHeaders } from './scripts/cloudflareHeaders.ts';
+import { buildVersion } from './scripts/buildVersion.ts';
 import { startupSizeLimit } from './scripts/startupSize.ts';
 import firebaseConfig from './src/firebase-config.json' with { type: 'json' };
 
@@ -148,7 +149,7 @@ function instantStartupPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), instantStartupPlugin(), startupSizeLimit(112)],
+  plugins: [react(), instantStartupPlugin(), buildVersion(), startupSizeLimit(112)],
   // Firebase/Firestore is a lazily loaded chunk (~580 kB, signed-in users only), and so is the passphrase
   // strength checker (zxcvbn and its dictionaries, ~1.7 MB, fetched only when a passphrase is chosen).
   build: { chunkSizeWarningLimit: 1800 },
