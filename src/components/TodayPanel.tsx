@@ -45,9 +45,15 @@ const TodayRow = memo(function TodayRow({ med, doseKey, atMs, status, onLog, onU
   const done = status === 'taken' || status === 'skipped';
   const line = [med.dosage, amountText(med), clockInLine ? formatClock(new Date(atMs)) : ''].filter(Boolean).join(', ');
   return (
-    <li className={`dose${done ? ' is-done' : ''}`} data-dose={`${med.id}|${doseKey}`}>
+    <li className={`dose${done ? ` is-${status}` : ''}`} data-dose={`${med.id}|${doseKey}`}>
       <span className="dose-icon">
         <MedIcon form={med.form} color={med.color} name={med.name} />
+        <span className="dose-mark mark-taken">
+          <Icon name="check" size={13} weight={3.4} />
+        </span>
+        <span className="dose-mark mark-skipped">
+          <Icon name="minus" size={13} weight={3.4} />
+        </span>
       </span>
       <button type="button" className="dose-med" onClick={() => onOpenMed(med.id)}>
         <span className="dose-name">{med.name}</span>

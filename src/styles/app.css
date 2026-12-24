@@ -650,18 +650,39 @@
   min-height: 58px;
 }
 .dose-icon {
+  position: relative;
   flex: none;
   display: grid;
   place-items: center;
 }
-.dose-icon .med-icon {
+/* A finished dose keeps its icon as it is and gets a mark on the corner: a check if taken, a dash if skipped. */
+.dose-mark {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  color: var(--surface);
+  opacity: 0;
+  transform: scale(0.3);
   transition:
-    transform 0.25s,
-    opacity 0.25s;
+    transform 0.25s var(--ease),
+    opacity 0.15s;
 }
-.dose.is-done .med-icon {
-  opacity: 0.35;
-  transform: scale(0.82);
+.mark-taken {
+  background: var(--success);
+}
+.mark-skipped {
+  background: var(--warning-mark);
+}
+.dose.is-taken .mark-taken,
+.dose.is-skipped .mark-skipped {
+  opacity: 1;
+  transform: none;
 }
 /* (With very large text, the buttons go below the name instead of squeezing it.) */
 .dose-med {
@@ -738,7 +759,7 @@
   width: 50px;
   height: 50px;
   border-radius: 12px;
-  background: #fff;
+  background: var(--surface);
 }
 .due-rows .dose-name {
   font-size: 1.125rem;
