@@ -454,6 +454,18 @@
   padding: 14px;
   border-radius: var(--radius);
 }
+/* Absolutely positioned pickers can extend past .content; keep them scrollable above the fixed bar. */
+@media (max-width: 1039.98px) {
+  .app:has(> .tabbar) .popover::after {
+    content: '';
+    position: absolute;
+    top: calc(100% + 1px);
+    left: 0;
+    width: 1px;
+    height: var(--tabbar-clearance);
+    pointer-events: none;
+  }
+}
 .pick-label {
   margin: 0 0 6px;
   color: var(--text-muted);
