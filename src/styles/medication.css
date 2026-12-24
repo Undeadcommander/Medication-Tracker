@@ -1,0 +1,965 @@
+/* Segmented controls in medication details and the clock. */
+.seg {
+  position: relative;
+  display: flex;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.seg-thumb {
+  position: absolute;
+  inset: 4px auto 4px 4px;
+  border-radius: 9px;
+  background: var(--tab-on);
+  box-shadow: var(--shadow);
+  transition: transform 0.24s var(--ease);
+}
+.seg button {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  font-size: min(0.9375rem, 6vw);
+  font-weight: 600;
+}
+
+/* Add, edit and change schedule. The pane can be narrow even on desktop. */
+.stack.med-form {
+  container-type: inline-size;
+  gap: 18px;
+}
+.stack.schedule-form {
+  gap: 20px;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 12px;
+}
+.form-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 60px;
+  padding: 8px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  text-align: left;
+  font-size: 0.9375rem;
+  cursor: pointer;
+}
+.form-row strong,
+.form-foot strong,
+.sched-summary strong {
+  font-weight: 600;
+}
+.form-row .field-hint {
+  display: block;
+}
+.form-row > .icon,
+.about summary .icon {
+  color: var(--text-muted);
+  transition: transform 0.2s;
+}
+.form-row[aria-expanded='true'] > .icon,
+.about[open] summary .icon {
+  transform: rotate(180deg);
+}
+.stack.form-more {
+  gap: 18px;
+  padding: 4px 0 20px;
+  animation: drop 0.16s ease-out;
+}
+.colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: -4px;
+}
+.color input {
+  appearance: none;
+  display: block;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  padding: 5px;
+  border: 2.5px solid transparent;
+  border-radius: 50%;
+  background: currentColor content-box;
+  cursor: pointer;
+}
+.color input:checked {
+  border-color: var(--text);
+}
+@media (prefers-color-scheme: dark) {
+  .color input {
+    background-color: color-mix(in srgb, currentColor, white 18%);
+  }
+}
+.pane-foot.form-foot {
+  justify-content: space-between;
+  padding-top: 18px;
+}
+.form-foot p {
+  flex: 1 1 200px;
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+}
+.form-foot p span {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.875rem;
+  color: var(--text-muted);
+}
+
+/* Drug lookup and the medication form list share the same option rows. */
+.medname-box,
+.select,
+.timebox,
+.native-date {
+  position: relative;
+  min-width: 0;
+}
+.medname-box .input {
+  padding-right: 44px;
+}
+.medname-box .spinner {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  pointer-events: none;
+}
+.medname-spell,
+.picks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.medname-spell {
+  margin-top: 8px;
+  font-size: 0.875rem;
+}
+.medname-spell .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.lookup {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  min-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+}
+.lookup.is-found {
+  color: var(--primary);
+  font-weight: 600;
+}
+.opener,
+.opener-text {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.opener {
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  height: auto;
+  padding-block: 3px;
+  text-align: left;
+  font-weight: 600;
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
+}
+.opener > .icon {
+  color: var(--text-muted);
+}
+.opener[aria-expanded='true'] {
+  border-color: var(--primary);
+}
+.select-list,
+.popover {
+  position: absolute;
+  z-index: 8;
+  top: calc(100% + 6px);
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  animation: drop 0.16s ease-out;
+}
+.select-list {
+  inset-inline: 0;
+  max-height: min(292px, 45dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  list-style: none;
+}
+.select-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.select-option .muted {
+  margin-left: auto;
+  font-size: 0.875rem;
+}
+.select-option > .icon {
+  margin-left: auto;
+  color: var(--primary);
+}
+.select-option[aria-selected='true'] {
+  font-weight: 600;
+}
+.select-option.is-active {
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+}
+
+/* Strength, frequency and custom repeats */
+.choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.med-form .choices {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.choice,
+.pick,
+.pick-grid button {
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 15px;
+  border: 1.5px solid var(--edge);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  transition: background-color 0.15s, transform 0.12s;
+}
+.choice {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 60px;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+.choice input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.choice:has(input:focus-visible) {
+  outline: 3px solid var(--primary);
+  outline-offset: 2px;
+}
+.choice-hint {
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  line-height: 1.125rem;
+  font-weight: 400;
+}
+.choice.is-on,
+.pick[aria-pressed='true'],
+.pick-grid button[aria-pressed='true'] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-contrast);
+}
+.choice.is-on .choice-hint {
+  color: inherit;
+  opacity: 0.9;
+}
+.choice:active,
+.pick:active,
+.pick-grid button:not([aria-disabled='true']):active {
+  transform: scale(0.96);
+}
+.stepper {
+  display: flex;
+  align-items: center;
+  height: 48px;
+  border: 1.5px solid var(--edge);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.stepper input {
+  flex: 1;
+  min-width: 0;
+  width: 36px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-weight: 600;
+  text-align: center;
+}
+.stepper button,
+.timebox-remove {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+}
+.stepper button:disabled {
+  opacity: 0.45;
+}
+.sched-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  animation: drop 0.16s ease-out;
+}
+.sched-repeat,
+.sched-units,
+.weekday-shortcuts,
+.times {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.sched-repeat {
+  gap: 12px;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.sched-units {
+  gap: 6px;
+}
+.sched-units .pick {
+  min-height: 48px;
+  padding: 0 16px;
+}
+.weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+}
+.weekdays .pick {
+  min-height: 46px;
+  padding: 0;
+}
+.weekday-shortcuts {
+  gap: 4px;
+  margin: -2px -10px -8px;
+}
+.weekday-shortcuts .btn {
+  padding: 0 10px;
+}
+.fixed-value {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  margin: 0;
+}
+.sched-summary {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  line-height: 1.375rem;
+}
+.sched-summary span {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+/* Time and date fields */
+.times {
+  gap: 10px;
+}
+.times > .btn {
+  padding-inline: 12px;
+}
+.timebox {
+  flex: 0 1 172px;
+}
+.timebox-field {
+  position: relative;
+}
+.timebox-field .input,
+.native-date .input {
+  min-width: 0;
+  font-weight: 600;
+}
+.timebox-field:has(.timebox-remove) .input {
+  padding-right: 44px;
+}
+.timebox-field .input[aria-expanded='true']:not([aria-invalid='true']) {
+  border-color: var(--primary);
+}
+.timebox-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  color: var(--text-muted);
+}
+.native-date.is-empty .input:not(:focus) {
+  color: transparent;
+}
+.native-date > span {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.native-date input:focus + span {
+  display: none;
+}
+.popover {
+  top: calc(100% + 8px);
+  max-width: 100cqi;
+  padding: 14px;
+  border-radius: var(--radius);
+}
+.pick-label {
+  margin: 0 0 6px;
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.pick-grid + .pick-label {
+  margin-top: 12px;
+}
+.pick-grid,
+.cal-week {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+}
+.pick-grid button {
+  padding: 0;
+  border-color: transparent;
+  border-radius: 9px;
+}
+.popover .field-hint {
+  margin-top: 8px;
+}
+.pick-foot {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+.pick-foot .seg {
+  flex: 1;
+}
+.cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 0.9375rem;
+  font-weight: 700;
+}
+.cal-week,
+.cal-days {
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+.cal-week {
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  text-align: center;
+}
+.cal-days {
+  grid-template-rows: repeat(6, 40px);
+}
+.cal-days button {
+  min-height: 40px;
+}
+.cal-days button.is-today[aria-pressed='false'] {
+  border-color: var(--dot);
+}
+.cal-days button[aria-disabled='true'] {
+  cursor: default;
+  color: var(--text-muted);
+  opacity: 0.6;
+}
+.cal-clear {
+  margin-top: 6px;
+}
+@media (hover: hover) {
+  .choice:not(.is-on):hover,
+  .pick[aria-pressed='false']:hover,
+  .pick-grid button[aria-pressed='false']:not([aria-disabled='true']):hover,
+  .stepper button:enabled:hover,
+  .timebox-remove:hover {
+    background: var(--primary-wash);
+    border-color: var(--primary);
+  }
+}
+@container (max-width: 560px) {
+  .med-form .choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .form-grid-wide {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 18px;
+  }
+  .form-foot .btn {
+    width: 100%;
+  }
+  .picks .pick {
+    padding-inline: 12px;
+  }
+  .weekdays {
+    gap: 4px;
+  }
+  .weekday-rest {
+    display: none;
+  }
+  .timebox {
+    flex-basis: calc(50% - 5px);
+  }
+}
+@container (max-width: 390px) {
+  .form-more .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .opener,
+  .native-date .input,
+  .timebox-field .input {
+    padding-inline: 8px;
+  }
+  .native-date > span {
+    left: 10px;
+  }
+  .weekday-shortcuts .btn {
+    padding-inline: 6px;
+  }
+}
+@container (max-width: 285px) {
+  .choice {
+    padding-inline: 7px;
+  }
+  .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .timebox {
+    flex-basis: 100%;
+  }
+  .sched-custom {
+    padding: 10px;
+  }
+}
+
+/* Label text can run to a paragraph: this much says what it's for, and About has all of it. */
+.clamp {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* Medication detail */
+.detail-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: -6px -10px 12px;
+}
+.detail-bar .btn-text {
+  gap: 6px;
+  margin-right: auto;
+}
+.detail-bar .detail-edit {
+  color: var(--text);
+}
+.confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 16px;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--danger-soft);
+  color: var(--danger-soft-text);
+  font-size: 0.9375rem;
+  line-height: 1.3125rem;
+  animation: drop 0.16s ease-out;
+}
+.confirm-bar strong {
+  flex: 1 1 200px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.confirm-bar .btn:not(.btn-danger) {
+  color: inherit;
+  border-color: currentColor;
+}
+.detail-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  overflow-wrap: anywhere;
+}
+.detail-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 80px;
+  height: 80px;
+  border-radius: 16px;
+  background: var(--surface-2);
+}
+.detail-hero h2 {
+  margin: 0;
+  font-size: 1.875rem;
+  letter-spacing: -0.015em;
+  line-height: 1.1;
+}
+.detail-hero p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9375rem;
+  line-height: 1.35;
+}
+.detail-hero h2 + p {
+  margin-top: 6px;
+}
+.detail-facts {
+  display: flex;
+  gap: 16px;
+  margin: 24px 0 20px;
+  overflow-wrap: anywhere;
+}
+.detail-facts > div {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 2px;
+}
+.detail-facts dd {
+  order: -1;
+  margin: 0;
+  font-size: 1.375rem;
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.detail-facts dt {
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  line-height: 1.35;
+}
+.detail-facts + .seg {
+  margin-bottom: 18px;
+  border-radius: var(--radius);
+}
+.detail-facts + .seg .seg-thumb {
+  border-radius: 11px;
+}
+.detail-h {
+  margin: 0 0 8px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+#med-panel-overview .detail-h {
+  margin-bottom: 10px;
+  font-weight: 600;
+}
+.days,
+.log,
+.lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.days {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 18px;
+}
+.day {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  color: var(--text-muted);
+  font-size: min(0.75rem, 3.6vw);
+  line-height: 1rem;
+}
+.day-box {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 40px;
+  border: 2px solid var(--edge);
+  border-radius: 9px;
+}
+.day-box + :not(.day-box) {
+  margin-top: 3px;
+}
+/* Several doses a day: one box each, from the first at the top to the last. */
+.is-some .day-box {
+  height: 30px;
+  border-radius: 8px;
+}
+.is-few .day-box {
+  height: 21px;
+  border-radius: 6px;
+}
+.is-many .day-box {
+  height: 10px;
+  border-radius: 4px;
+}
+.is-many .day-box .icon {
+  display: none;
+}
+.day-box.is-skipped {
+  border-style: dashed;
+}
+.day-box.is-taken {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-contrast);
+}
+.day-box.is-missed {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.has-missed,
+.day .is-today {
+  font-weight: 700;
+}
+.line {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 58px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+  font-size: 0.9375rem;
+  line-height: 1.35;
+}
+.line dt {
+  flex: 0 0 5.75rem;
+  font-size: 0.875rem;
+  color: var(--text-muted);
+}
+.line dd,
+.detail-warning span {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.lines .line {
+  flex-wrap: wrap;
+}
+.lines .line dd {
+  flex-basis: 5rem;
+}
+.line-sub {
+  display: block;
+  font-size: 0.875rem;
+  color: var(--text-muted);
+}
+.line-notes {
+  white-space: pre-wrap;
+}
+.detail-warning {
+  width: 100%;
+  gap: 10px;
+  border-inline: 0;
+  border-bottom: 0;
+  background: transparent;
+  color: var(--danger);
+  font-weight: 600;
+  text-align: left;
+}
+
+/* Doses and drug information */
+.log + .detail-h {
+  margin-top: 18px;
+}
+.log li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  border-top: 1px solid var(--border);
+  font-size: 0.9375rem;
+  line-height: 1.35;
+}
+.log-day {
+  flex: 0 0 6.875rem;
+}
+.log li:has(.log-when) {
+  min-height: 48px;
+}
+.log-when {
+  flex: 1 1 3.5rem;
+}
+.log-status {
+  font-weight: 600;
+}
+.log-status.is-missed {
+  color: var(--danger);
+}
+.log-status.is-skipped,
+.log-status.is-untracked {
+  color: var(--text-muted);
+}
+.log-status.is-due {
+  color: var(--primary);
+}
+.log .btn {
+  justify-content: flex-end;
+  width: 6.5rem;
+  padding: 0;
+}
+.log-all {
+  margin-top: 8px;
+}
+.detail-none {
+  margin: 0;
+  font-size: 0.9375rem;
+  overflow-wrap: anywhere;
+}
+.boxed {
+  margin: 0 0 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+  color: var(--danger-soft-text);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+.about {
+  border-top: 1px solid var(--border);
+}
+.about summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 50px;
+  font-weight: 600;
+  font-size: 0.9375rem;
+  cursor: pointer;
+  list-style: none;
+}
+.about summary::-webkit-details-marker {
+  display: none;
+}
+.about p {
+  margin: 0 0 16px;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--text-muted);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.about-links {
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
+}
+.about-links a {
+  font-weight: 600;
+}
+.about-note {
+  margin: 8px 0 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+@media (max-width: 560px) {
+  .detail-bar {
+    margin-top: 0;
+  }
+  .detail-hero h2 {
+    font-size: 1.625rem;
+  }
+  .detail-facts dd {
+    font-size: 1.1875rem;
+  }
+  .days {
+    gap: 3px;
+  }
+  .day-box .icon {
+    width: 13px;
+    height: 13px;
+  }
+  .line {
+    gap: 12px;
+  }
+  .line dt {
+    flex-basis: 78px;
+  }
+  .log li {
+    gap: 8px;
+    font-size: 0.875rem;
+  }
+  .log .btn {
+    width: 4.875rem;
+  }
+}
+@media (max-width: 359px) {
+  .detail-hero,
+  .detail-facts,
+  .line,
+  .log li {
+    gap: 8px;
+  }
+  .detail-facts dd {
+    font-size: 1.0625rem;
+  }
+  .line .btn {
+    padding-inline: 8px;
+  }
+  .days {
+    gap: 2px;
+  }
+  .day-box .icon {
+    width: 11px;
+  }
+}

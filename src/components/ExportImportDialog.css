@@ -1,93 +1,82 @@
-/* Export / import dialog. Uses design tokens only. */
-.ei-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 4px;
-  margin-bottom: 16px;
-  background: var(--surface-2);
-  border-radius: var(--radius-sm);
-}
-.ei-tab {
-  flex: 1;
-  min-height: 40px;
-  padding: 8px 12px;
-  border: 0;
-  border-radius: calc(var(--radius-sm) - 2px);
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-.ei-tab:hover {
-  color: var(--text);
-}
-.ei-tab[aria-selected='true'] {
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: var(--shadow);
-}
-
-.ei-panel {
+/* Backups and cloud encryption use the same passphrase and recovery controls. */
+.ei-panel,
+.ei-form,
+.ei-preview,
+.enc-notices {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
+  min-width: 0;
+}
+.ei-panel[role='tabpanel'] {
+  margin-top: 20px;
 }
 .ei-lead,
 .ei-summary {
   margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.375rem;
 }
-.ei-summary {
-  padding: 10px 14px;
-  border-radius: var(--radius-sm);
-  background: var(--primary-soft);
-  color: var(--text);
-  font-size: 0.92rem;
+.ei-panel .btn,
+.ei-foot .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.ei-lead code {
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--surface-2);
-  font-size: 0.9em;
+.ei-foot {
+  margin-top: 18px;
+  gap: 10px;
+  padding-top: 18px;
 }
-
-.ei-form {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+.ei-foot .btn {
+  flex: 0 1 auto;
+  min-height: 48px;
+  padding: 0 20px;
+  font-size: 1rem;
 }
 .ei-input-row {
-  display: flex;
-  gap: 8px;
+  position: relative;
 }
 .ei-input-row .input {
-  flex: 1;
-  min-width: 0;
+  padding-right: 74px;
 }
 .ei-input-row .btn {
-  flex-shrink: 0;
-  min-width: 64px;
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 60px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--primary);
+  font-size: 0.875rem;
 }
 .ei-file {
-  padding: 8px;
-}
-.ei-file::file-selector-button {
-  margin-right: 10px;
-  padding: 6px 12px;
-  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 10px 10px 14px;
+  border: 1.5px dashed var(--edge);
   border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  color: var(--text);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
+  font-size: 0.9375rem;
+}
+.ei-file .icon {
+  color: var(--text-muted);
+}
+.ei-file span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ei-file .btn {
+  flex: none;
 }
 
-/* Strength meter */
 .ei-meter-wrap {
   display: flex;
   align-items: center;
   gap: 12px;
+  font-size: 0.875rem;
+  color: var(--text-muted);
 }
 .ei-meter {
   display: flex;
@@ -98,108 +87,149 @@
   flex: 1;
   height: 6px;
   border-radius: 3px;
-  background: var(--border);
+  background: var(--edge);
+  transition: background-color 0.2s;
 }
 .ei-meter[data-score='0'] span.on {
   background: var(--danger);
 }
-.ei-meter[data-score='1'] span.on {
-  background: var(--warning);
-}
+.ei-meter[data-score='1'] span.on,
 .ei-meter[data-score='2'] span.on {
-  background: var(--warning);
+  background: var(--warning-mark);
 }
 .ei-meter[data-score='3'] span.on,
 .ei-meter[data-score='4'] span.on {
   background: var(--success);
 }
 .ei-meter-label {
-  min-width: 128px;
-  font-size: 0.85rem;
-  color: var(--text-muted);
+  min-width: 150px;
   text-align: right;
 }
 
-/* Generated passphrase */
+.ei-generated,
+.enc-recovery {
+  padding: 18px;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
 .ei-generated {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 12px;
-  border: 1px dashed var(--primary);
-  border-radius: var(--radius-sm);
-  background: var(--primary-soft);
+  gap: 14px;
+  padding: 12px 12px 12px 14px;
 }
-.ei-generated-text {
-  flex: 1 1 200px;
+.ei-generated p {
+  flex: 1 1 130px;
+}
+.ei-generated-text,
+.enc-recovery-key {
+  display: block;
+  flex-basis: 100%;
   min-width: 0;
   overflow-wrap: anywhere;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 1rem;
-  font-weight: 600;
-  color: var(--text);
+  font: 600 1rem/1.5 var(--mono);
   user-select: all;
+  -webkit-user-select: all;
 }
-.ei-generated-note {
+.enc-recovery-key {
+  margin-bottom: 14px;
+  font-size: 1.25rem;
+  letter-spacing: 0.02em;
+}
+.ei-generated .btn,
+.enc-recovery .btn {
+  background: var(--surface);
+}
+.copy-error {
   flex-basis: 100%;
-  margin: 0;
+  order: 1;
 }
 
-/* Import */
-.ei-preview {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+.enc-notices {
+  gap: 12px;
 }
-.ei-modes {
+.enc-section,
+.enc-actions,
+.enc-links {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  margin: 0;
-  padding: 0;
-  border: 0;
+}
+.enc-section {
+  gap: 12px 20px;
+  padding: 18px 0;
+  border-top: 1px solid var(--border);
+}
+.enc-section:last-child {
+  padding-bottom: 4px;
+}
+.enc-section > div:first-child {
+  flex: 1 1 260px;
   min-width: 0;
 }
-.ei-modes legend {
-  padding: 0;
-  margin-bottom: 6px;
+.enc-section h3 {
+  margin-bottom: 3px;
+  font-size: 1rem;
+  line-height: 1.375rem;
 }
-.ei-mode {
+.enc-check {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  font-size: 0.9375rem;
   cursor: pointer;
 }
-.ei-mode:has(input:checked) {
-  border-color: var(--primary);
-  background: var(--primary-soft);
+.enc-check-box {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--edge);
+  border-radius: 7px;
+  color: var(--primary-contrast);
+  transition: background-color 0.15s;
 }
-.ei-mode:has(input:focus-visible) {
-  outline: 2px solid var(--focus);
+.enc-check input:not(:checked) + .enc-check-box .icon {
+  visibility: hidden;
+}
+.enc-check input:checked + .enc-check-box {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+.enc-check input:focus-visible + .enc-check-box {
+  outline: 3px solid var(--primary);
   outline-offset: 2px;
 }
-.ei-mode input {
-  margin-top: 4px;
-  accent-color: var(--primary);
+.enc-unlock {
+  gap: 16px;
 }
-.ei-mode > span {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.enc-unlock .btn-primary {
+  min-height: 52px;
+  font-size: 1rem;
 }
-
+.enc-links {
+  gap: 0 16px;
+  justify-content: space-between;
+}
+.enc-links .btn {
+  padding: 0;
+  border: 0;
+  text-align: left;
+}
 @media (max-width: 560px) {
   .ei-meter-wrap {
     flex-direction: column;
     align-items: stretch;
-    gap: 6px;
+    gap: 8px;
   }
   .ei-meter-label {
     text-align: left;
+  }
+  .enc-recovery-key {
+    font-size: 1.0625rem;
   }
 }

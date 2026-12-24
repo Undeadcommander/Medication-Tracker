@@ -11,6 +11,7 @@ import {
   signInWithGoogle,
   type User,
 } from '../lib/auth';
+import { Alert } from './Icon';
 
 /** Back in the app with no result after this long: the result probably isn't coming. */
 const STALL_AFTER_RETURN_MS = 8_000;
@@ -44,7 +45,7 @@ interface Props {
 
 function GoogleLogo() {
   return (
-    <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden>
+    <svg width="20" height="20" viewBox="0 0 48 48" aria-hidden>
       <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
       <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
       <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
@@ -187,92 +188,85 @@ export function SignInScreen({ onSignIn, initialError = null, notice = null, wai
   return (
     <main className="signin">
       <div className="signin-card card">
-        <img src={`${import.meta.env.BASE_URL}icons/icon.svg`} alt="" width={64} height={64} className="signin-logo" />
+        <img src={`${import.meta.env.BASE_URL}icons/icon.svg`} alt="" width={68} height={68} className="signin-logo" />
         <h1>Dosely</h1>
-        <p className="muted">Keep track of your medications, schedules and reminders, all in one place.</p>
+        <p className="signin-lead muted">Keep track of your medications, schedules and reminders, all in one place.</p>
 
-        {notice && (
-          <div className="alert alert-success" role="status">
-            {notice}
-          </div>
-        )}
+        <div className="signin-choices">
+          {notice && <Alert kind="success" role="status">{notice}</Alert>}
+          {FIREBASE_CONFIGURED ? (
+            <button
+              ref={googleBtn}
+              type="button"
+              className="btn google-btn"
+              onClick={signIn}
+              disabled={busy || !ready || Boolean(waiting)}
+              aria-busy={busy || !ready}
+            >
+              {busy || !ready ? <span className="spinner" aria-hidden /> : <GoogleLogo />}
+              {busy ? (stalled ? 'Still signing in…' : 'Signing in…') : ready ? 'Sign in with Google' : 'Loading…'}
+            </button>
+          ) : (
+            <Alert kind="warning" role="note">
+              Google sign-in isn't configured yet. Add your Firebase settings to <code>.env</code> (see docs/development.md).
+            </Alert>
+          )}
 
-        {FIREBASE_CONFIGURED ? (
-          <button
-            ref={googleBtn}
-            type="button"
-            className="btn google-btn"
-            onClick={signIn}
-            disabled={busy || !ready || Boolean(waiting)}
-            aria-busy={busy || !ready}
-          >
-            {busy || !ready ? <span className="spinner" aria-hidden /> : <GoogleLogo />}
-            {busy ? (stalled ? 'Still signing in…' : 'Signing in…') : ready ? 'Sign in with Google' : 'Loading…'}
-          </button>
-        ) : (
-          <div className="alert alert-warning" role="note">
-            Google sign-in isn't configured yet. Add your Firebase settings to <code>.env</code> (see docs/development.md).
-          </div>
-        )}
-
-        {busy && stalled && !waiting && (
-          <div className="alert alert-warning signin-stalled" role="status">
-            <p>
+          {busy && stalled && !waiting && (
+            <Alert
+              kind="warning"
+              role="status"
+              actions={
+                <>
+                  <button type="button" className="btn btn-sm" onClick={() => location.reload()}>
+                    Reload
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={cancelSignIn}>
+                    Cancel
+                  </button>
+                </>
+              }
+            >
               This is taking longer than it should. If you've finished signing in with Google, reload Dosely to pick up
               your account.
-            </p>
-            <div className="signin-stalled-actions">
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => location.reload()}>
-                Reload
-              </button>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={cancelSignIn}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
+            </Alert>
+          )}
 
-        {waiting && (
-          <div className="alert alert-warning signin-stalled" role="status">
-            <p>
-              <span className="spinner" aria-hidden /> Removing this account's old data from this device before{' '}
+          {waiting && (
+            <Alert
+              kind="info"
+              role="status"
+              actions={
+                <button ref={waitingCancel} type="button" className="btn btn-sm" onClick={onCancelWaiting}>
+                  Cancel
+                </button>
+              }
+            >
+              Removing this account's old data from this device before{' '}
               {waiting.provider === 'guest' ? 'starting over' : 'signing in'}… If it's still being deleted in another tab, this
               can take up to a minute.
-            </p>
-            <div className="signin-stalled-actions">
-              <button ref={waitingCancel} type="button" className="btn btn-sm btn-ghost" onClick={onCancelWaiting}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
+            </Alert>
+          )}
 
-        {error && (
-          <div className="alert alert-error" role="alert">
-            {error}
-          </div>
-        )}
-
-        <div className="signin-divider">
-          <span>or</span>
+          {error && <Alert kind="error" role="alert">{error}</Alert>}
+          <button
+            ref={guestBtn}
+            type="button"
+            className="btn btn-text btn-lg"
+            disabled={Boolean(waiting)}
+            onClick={() => {
+              attemptSeq.current++; // a Google sign-in still pending mustn't replace this choice
+              origin.current = 'guest';
+              setBusy(false);
+              setError(null);
+              onSignIn(GUEST_USER);
+            }}
+          >
+            Continue without an account
+          </button>
         </div>
-        <button
-          ref={guestBtn}
-          type="button"
-          className="btn btn-ghost"
-          disabled={Boolean(waiting)}
-          onClick={() => {
-            attemptSeq.current++; // a Google sign-in still pending mustn't replace this choice
-            origin.current = 'guest';
-            setBusy(false);
-            setError(null);
-            onSignIn(GUEST_USER);
-          }}
-        >
-          Continue without an account
-        </button>
         <p className="signin-privacy muted">
-          Sign in with Google to sync your medications across your devices. Only your account can read them.
+          Google sign-in syncs your medications across your devices, and only your account can read them.
           Without an account, everything stays on this device.
         </p>
         <p className="signin-diag muted" aria-label="Diagnostics">

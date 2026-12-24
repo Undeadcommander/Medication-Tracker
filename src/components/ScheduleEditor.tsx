@@ -1,15 +1,11 @@
 import { useId } from 'react';
-import {
-  DEFAULT_TIMES,
-  describeSchedule,
-  effectiveTimes,
-  formatTime12,
-  fromDateKey,
-  PRESET_LABELS,
-  WEEKDAY_SHORT,
-} from '../../shared/schedule';
+import { DEFAULT_TIMES, fromDateKey, PRESET_LABELS, toDateKey, WEEKDAY_SHORT } from '../../shared/schedule';
 import { formatDay } from '../lib/doses';
-import type { FrequencyPreset, RepeatUnit, Schedule } from '../../shared/types';
+import { animatesOut } from '../lib/leave';
+import type { FrequencyPreset, Schedule } from '../../shared/types';
+import { ChoiceCards, Stepper } from './controls';
+import { Alert, Icon } from './Icon';
+import { DateField, TimeField } from './pickers';
 
 interface Props {
   value: Schedule;
@@ -30,11 +26,27 @@ export function restartDate(r: RestartDay, now = new Date()): Date {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + (r === 'tomorrow' ? 1 : 0));
 }
 
-const PRESETS: { id: FrequencyPreset; hint: string }[] = [
-  { id: 'daily', hint: 'Once a day' },
-  { id: 'twice_daily', hint: 'Morning & evening' },
-  { id: 'every_other_day', hint: 'Every 2nd day' },
-  { id: 'custom', hint: 'Days, weeks, times' },
+/**
+ * The first day a schedule may end on. One changed from `restart` on can't end before that: it would
+ * hide the doses logged since.
+ */
+export function earliestEnd(startDate: string, restart?: RestartDay, now = new Date()): string {
+  const from = restart ? toDateKey(restartDate(restart, now)) : startDate;
+  return from > startDate ? from : startDate;
+}
+
+const PRESETS = (
+  [
+    ['daily', 'Once a day'],
+    ['twice_daily', 'Morning, evening'],
+    ['every_other_day', 'Every 2nd day'],
+    ['custom', 'Days, weeks, times'],
+  ] as const
+).map(([id, hint]) => ({ id, label: PRESET_LABELS[id], hint }));
+const SHORTCUTS: [string, number[]][] = [
+  ['Every day', [0, 1, 2, 3, 4, 5, 6]],
+  ['Weekdays', [1, 2, 3, 4, 5]],
+  ['Weekends', [0, 6]],
 ];
 
 /** Fixed dose counts per preset; custom allows 1–8. */
@@ -56,6 +68,9 @@ function fitTimes(times: string[], count: number | undefined, preset: FrequencyP
 export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false, restart, onRestartChange, onChange }: Props) {
   const uid = useId();
   const set = (patch: Partial<Schedule>) => onChange({ ...s, ...patch });
+  // Until the user picks times, the schedule follows its preset's usual ones.
+  const times = s.useSpecificTimes ? s.times : DEFAULT_TIMES[s.preset];
+  const setTimes = (next: string[]) => set({ useSpecificTimes: true, times: next });
 
   const setPreset = (preset: FrequencyPreset) => {
     const base = s.useSpecificTimes ? s.times : DEFAULT_TIMES[preset];
@@ -68,62 +83,32 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
     onChange(next);
   };
 
-  const toggleSpecific = (on: boolean) =>
-    set({ useSpecificTimes: on, times: on ? [...effectiveTimes(s)] : [...DEFAULT_TIMES[s.preset]] });
-
-  const setTime = (i: number, t: string) => {
-    const times = [...s.times];
-    times[i] = t;
-    set({ times });
-  };
-
   const fixedCount = PRESET_COUNT[s.preset];
   const interval = s.interval ?? 1;
   const unit = s.unit ?? 'week';
   const weekdays = s.weekdays ?? [];
 
   return (
-    <fieldset className="sched">
-      <legend className="field-label">How often?</legend>
-      <div className="preset-grid" role="radiogroup" aria-label="Frequency">
-        {PRESETS.map((p) => (
-          <label key={p.id} className={`preset ${s.preset === p.id ? 'selected' : ''}`}>
-            <input
-              type="radio"
-              name={`${uid}-preset`}
-              value={p.id}
-              checked={s.preset === p.id}
-              onChange={() => setPreset(p.id)}
-            />
-            <span className="preset-title">{PRESET_LABELS[p.id]}</span>
-            <span className="preset-hint">{p.hint}</span>
-          </label>
-        ))}
+    <>
+      <div className="field">
+        <span className="field-label" id={`${uid}-often`}>
+          How often?
+        </span>
+        <ChoiceCards labelledBy={`${uid}-often`} items={PRESETS} value={s.preset} onChange={setPreset} />
       </div>
 
       {s.preset === 'custom' && (
-        <div className="sched-custom">
+        <div ref={animatesOut} className="sched-custom">
           <div className="sched-repeat">
-            <label htmlFor={`${uid}-interval`}>Repeat every</label>
-            <input
-              id={`${uid}-interval`}
-              className="input sched-num"
-              type="number"
-              inputMode="numeric"
-              min={1}
-              max={365}
-              value={interval}
-              onChange={(e) => set({ interval: Math.min(365, Math.max(1, Math.floor(Number(e.target.value) || 1))) })}
-            />
-            <select
-              className="select sched-unit"
-              aria-label="Repeat unit"
-              value={unit}
-              onChange={(e) => set({ unit: e.target.value as RepeatUnit })}
-            >
-              <option value="day">{interval === 1 ? 'day' : 'days'}</option>
-              <option value="week">{interval === 1 ? 'week' : 'weeks'}</option>
-            </select>
+            <span>Repeat every</span>
+            <Stepper label="Repeat every" value={interval} min={1} max={365} onChange={(n) => set({ interval: n })} />
+            <div className="sched-units" role="group" aria-label="Days or weeks">
+              {(['day', 'week'] as const).map((u) => (
+                <button key={u} type="button" className="pick" aria-pressed={unit === u} onClick={() => set({ unit: u })}>
+                  {interval === 1 ? u : `${u}s`}
+                </button>
+              ))}
+            </div>
           </div>
           {unit === 'week' && (
             <div className="field">
@@ -131,94 +116,60 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
                 On these days
               </span>
               <div className="weekdays" role="group" aria-labelledby={`${uid}-wd`}>
-                {WEEKDAY_SHORT.map((label, d) => {
-                  const on = weekdays.includes(d);
-                  return (
-                    <button
-                      key={label}
-                      type="button"
-                      className={`weekday ${on ? 'on' : ''}`}
-                      aria-pressed={on}
-                      onClick={() => {
-                        const next = on ? weekdays.filter((x) => x !== d) : [...weekdays, d].sort();
-                        if (next.length) set({ weekdays: next });
-                      }}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
+                {WEEKDAY_SHORT.map((d, i) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className="pick"
+                    aria-pressed={weekdays.includes(i)}
+                    aria-label={d}
+                    onClick={() =>
+                      set({ weekdays: weekdays.includes(i) ? weekdays.filter((x) => x !== i) : [...weekdays, i].sort() })
+                    }
+                  >
+                    {d.slice(0, 2)}
+                    <span className="weekday-rest">{d.slice(2)}</span>
+                  </button>
+                ))}
               </div>
               <div className="weekday-shortcuts">
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => set({ weekdays: [0, 1, 2, 3, 4, 5, 6] })}>
-                  Every day
-                </button>
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => set({ weekdays: [1, 2, 3, 4, 5] })}>
-                  Weekdays
-                </button>
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => set({ weekdays: [0, 6] })}>
-                  Weekends
-                </button>
+                {SHORTCUTS.map(([label, days]) => (
+                  <button key={label} type="button" className="btn btn-ghost btn-sm" onClick={() => set({ weekdays: days })}>
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
           )}
         </div>
       )}
 
-      <div className="sched-times">
-        <label className="switch-row">
-          <input type="checkbox" role="switch" checked={s.useSpecificTimes} onChange={(e) => toggleSpecific(e.target.checked)} />
-          <span>Choose specific times</span>
-        </label>
-        {s.useSpecificTimes ? (
-          <div className="time-list">
-            {s.times.map((t, i) => (
-              <div key={i} className="time-row">
-                <label className="visually-hidden" htmlFor={`${uid}-t${i}`}>
-                  Dose {i + 1} time
-                </label>
-                <input
-                  id={`${uid}-t${i}`}
-                  className="input time-input"
-                  type="time"
-                  value={t}
-                  onChange={(e) => setTime(i, e.target.value)}
-                  aria-invalid={!t || s.times.indexOf(t) !== i}
-                  required
-                />
-                {!fixedCount && s.times.length > 1 && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    aria-label={`Remove dose ${i + 1} time`}
-                    onClick={() => set({ times: s.times.filter((_, j) => j !== i) })}
-                  >
-                    ✕
-                  </button>
-                )}
-              </div>
-            ))}
-            {!fixedCount && s.times.length < MAX_TIMES && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => set({ times: [...s.times, addHours(s.times[s.times.length - 1] ?? '08:00', 4)] })}
-              >
-                + Add a time
-              </button>
-            )}
-            {fixedCount && (
-              <span className="field-hint">
-                {PRESET_LABELS[s.preset]} uses {fixedCount === 1 ? 'one time' : `${fixedCount} times`}. Pick Custom for more.
-              </span>
-            )}
-          </div>
-        ) : (
-          <p className="field-hint">
-            Using default {DEFAULT_TIMES[s.preset].length > 1 ? 'times' : 'time'}:{' '}
-            {DEFAULT_TIMES[s.preset].map(formatTime12).join(' and ')}
-          </p>
-        )}
+      <div className="field" role="group" aria-labelledby={`${uid}-times`}>
+        <span className="field-label" id={`${uid}-times`}>
+          {times.length > 1 ? 'Times' : 'Time'}
+        </span>
+        <div className="times">
+          {times.map((t, i) => (
+            <TimeField
+              key={i}
+              label={times.length > 1 ? `Dose ${i + 1} time` : 'Dose time'}
+              value={t}
+              invalid={!t || times.indexOf(t) !== i}
+              onChange={(v) => v !== t && setTimes(times.map((x, j) => (j === i ? v : x)))}
+              onRemove={!fixedCount && times.length > 1 ? () => setTimes(times.filter((_, j) => j !== i)) : undefined}
+            />
+          ))}
+          {!fixedCount && times.length < MAX_TIMES && (
+            <button
+              type="button"
+              className="btn btn-text btn-lg"
+              onClick={() => setTimes([...times, addHours(times[times.length - 1] || '08:00', 4)])}
+            >
+              <Icon name="plus" size={18} />
+              Add a time
+            </button>
+          )}
+        </div>
       </div>
 
       {lockStartDate && restart && onRestartChange && (
@@ -226,80 +177,59 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
           <span className="field-label" id={`${uid}-restart`}>
             New schedule starts
           </span>
-          <div className="restart-grid" role="radiogroup" aria-labelledby={`${uid}-restart`}>
-            {(['today', 'tomorrow'] as const).map((r) => (
-              <label key={r} className={`preset ${restart === r ? 'selected' : ''}`}>
-                <input
-                  type="radio"
-                  name={`${uid}-restart`}
-                  value={r}
-                  checked={restart === r}
-                  onChange={() => onRestartChange(r)}
-                />
-                <span className="preset-title">{r === 'today' ? 'Today' : 'Tomorrow'}</span>
-                <span className="preset-hint">{formatDay(restartDate(r))}</span>
-              </label>
-            ))}
-          </div>
-          {(s.preset === 'every_other_day' || (s.preset === 'custom' && (s.interval ?? 1) > 1)) && (
-            <span className="field-hint">The {s.preset === 'every_other_day' ? 'every-other-day' : 'repeat'} count starts again on this day.</span>
+          <ChoiceCards
+            labelledBy={`${uid}-restart`}
+            items={(['today', 'tomorrow'] as const).map((r) => ({
+              id: r,
+              label: r === 'today' ? 'Today' : 'Tomorrow',
+              hint: formatDay(restartDate(r)),
+            }))}
+            value={restart}
+            onChange={onRestartChange}
+          />
+          {(s.preset === 'every_other_day' || (s.preset === 'custom' && interval > 1)) && (
+            <span className="field-hint">
+              The {s.preset === 'every_other_day' ? 'every-other-day' : 'repeat'} count starts again on this day.
+            </span>
           )}
         </div>
       )}
 
-      <div className="sched-dates">
+      <div className="form-grid">
         {lockStartDate ? (
           <div className="field">
             <span className="field-label">First started</span>
-            <p className="sched-start-locked">{formatDay(fromDateKey(s.startDate))}</p>
+            <p className="fixed-value">{formatDay(fromDateKey(s.startDate))}</p>
           </div>
         ) : (
           <div className="field">
-            <label htmlFor={`${uid}-start`}>Start date</label>
-            <input
-              id={`${uid}-start`}
-              className="input"
-              type="date"
-              value={s.startDate}
-              required
-              onChange={(e) => e.target.value && set({ startDate: e.target.value })}
-            />
+            <label id={`${uid}-start-label`} htmlFor={`${uid}-start`}>
+              Starts
+            </label>
+            <DateField id={`${uid}-start`} labelledBy={`${uid}-start-label`} value={s.startDate} onChange={(d) => d && set({ startDate: d })} />
           </div>
         )}
         <div className="field">
-          <label htmlFor={`${uid}-end`}>
-            End date <span className="muted">(optional)</span>
+          <label id={`${uid}-end-label`} htmlFor={`${uid}-end`}>
+            Ends
           </label>
-          <input
+          <DateField
             id={`${uid}-end`}
-            className="input"
-            type="date"
-            value={s.endDate ?? ''}
-            min={s.startDate}
-            onChange={(e) => set({ endDate: e.target.value || undefined })}
+            labelledBy={`${uid}-end-label`}
+            value={s.endDate}
+            empty="Never"
+            clearLabel="No end date"
+            min={earliestEnd(s.startDate, lockStartDate ? restart : undefined)}
+            onChange={(d) => set({ endDate: d })}
           />
         </div>
       </div>
-
-      <p className="sched-summary" aria-live="polite">
-        <strong>Summary:</strong> {describeSchedule(s)}
-        {lockStartDate && restart ? `, starting ${restart}` : ''}
-      </p>
-      {savedStartDate !== undefined &&
-        (s.startDate > savedStartDate ? (
-          <p className="field-hint sched-edit-note sched-edit-warn" role="note">
-            Doses before the new start date won't show in this medication's history or count toward adherence. To
-            change the schedule from today on, keep the start date as it was.
-          </p>
-        ) : (
-          <p className="field-hint sched-edit-note">
-            {lockStartDate
-              ? restart === 'tomorrow'
-                ? "Today stays on your current schedule. Doses you've already logged and your adherence don't change."
-                : "Doses you've already logged, including today's, and your adherence don't change."
-              : "Schedule changes apply from now on. Doses you've already logged and your adherence stay as they were, so there's no need to change the start date."}
-          </p>
-        ))}
-    </fieldset>
+      {savedStartDate !== undefined && s.startDate > savedStartDate && (
+        <Alert kind="warning" role="note">
+          Doses before the new start date won't show in this medication's history or count toward adherence. To change the
+          schedule from today on, keep the start date as it was.
+        </Alert>
+      )}
+    </>
   );
 }

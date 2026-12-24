@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { isAbortError, searchDrugs, suggestSpellings, type DrugStrength, type DrugSuggestion } from '../lib/drugLookup';
-import './MedicationNameInput.css';
+import { animatesOut } from '../lib/leave';
 
 export interface MedicationNameInputProps {
   id?: string;
   value: string;
   onChange: (text: string) => void;
-  /** Called when the user selects a suggestion, and again when they pick a strength. */
-  onPick: (pick: { name: string; strength?: DrugStrength }) => void;
+  /**
+   * The name is one the search knows, with the strengths it comes in: picked from the list, or typed
+   * out in full (`typed`).
+   */
+  onPick: (pick: { name: string; strengths: DrugStrength[]; typed?: boolean }) => void;
   autoFocus?: boolean;
 }
 
@@ -30,11 +33,13 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
   const [spellings, setSpellings] = useState<string[]>([]);
   /** The query the current items/spellings were fetched for. */
   const [searched, setSearched] = useState('');
-  const [picked, setPicked] = useState<DrugSuggestion | null>(null);
-  const [strengthRxcui, setStrengthRxcui] = useState<string | null>(null);
+  // The latest, so a search started earlier reports to it.
+  const onPickRef = useRef(onPick);
+  onPickRef.current = onPick;
 
   const abortRef = useRef<AbortController | null>(null);
   const timerRef = useRef<number | undefined>(undefined);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(
     () => () => {
@@ -70,8 +75,11 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
       setSpellings(alternatives);
       setSearched(query.trim());
       setActive(-1);
-      setOpen(found.length > 0);
+      setOpen(found.length > 0 && document.activeElement === inputRef.current);
       setLoading(false);
+      // (Not when it comes in more than one kind, e.g. eye drops and tablets: that's the user's to pick.)
+      const exact = found.filter((s) => norm(s.name) === norm(query));
+      if (exact.length === 1) onPickRef.current({ name: query, strengths: exact[0].strengths, typed: true });
     } catch (e) {
       if (isAbortError(e) || controller.signal.aborted) return;
       // Network/API failure: stay quiet, free text keeps working.
@@ -85,12 +93,13 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
   const scheduleSearch = useCallback(
     (text: string) => {
       cancelPending();
+      // Don't let Enter choose a previous query's result while the new search is in flight.
+      setItems([]);
+      setOpen(false);
+      setActive(-1);
       if (text.trim().length < 2) {
-        setItems([]);
         setSpellings([]);
         setSearched('');
-        setOpen(false);
-        setActive(-1);
         setLoading(false);
         return;
       }
@@ -103,10 +112,6 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
   const handleInput = (e: ChangeEvent<HTMLInputElement>) => {
     const text = e.target.value;
     onChange(text);
-    if (picked && norm(text) !== norm(picked.name)) {
-      setPicked(null);
-      setStrengthRxcui(null);
-    }
     scheduleSearch(text);
   };
 
@@ -115,22 +120,14 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
     setLoading(false);
     setOpen(false);
     setActive(-1);
-    setPicked(s);
-    setStrengthRxcui(null);
     onChange(s.name);
-    onPick({ name: s.name });
-  };
-
-  const selectStrength = (s: DrugStrength) => {
-    if (!picked) return;
-    setStrengthRxcui(s.rxcui);
-    onPick({ name: picked.name, strength: s });
+    onPick({ name: s.name, strengths: s.strengths });
+    setSearched(''); // chosen: coming back to the field doesn't offer the list again
   };
 
   const applySpelling = (word: string) => {
+    inputRef.current?.focus();
     onChange(word);
-    setPicked(null);
-    setStrengthRxcui(null);
     cancelPending();
     void runSearch(word);
   };
@@ -178,10 +175,12 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
     }
   };
 
-  const recognized = picked !== null && norm(value) === norm(picked.name);
   const showSpellings = !loading && !open && spellings.length > 0 && searched === value.trim();
   const expanded = open && items.length > 0;
   const activeId = expanded && active >= 0 ? `${listId}-opt-${active}` : undefined;
+  useEffect(() => {
+    if (activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeId]);
 
   let status = '';
   if (loading) status = 'Searching medications…';
@@ -189,16 +188,17 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
   else if (showSpellings) status = `No matches. Did you mean ${spellings.join(' or ')}?`;
 
   return (
-    <div className="med-name">
-      <div className="med-name__control">
+    <div className="medname">
+      <div className="medname-box">
         <input
+          ref={inputRef}
           id={inputId}
-          className={`input med-name__input${recognized || loading ? ' med-name__input--adorned' : ''}`}
+          className="input"
           type="text"
           maxLength={200}
           role="combobox"
           aria-expanded={expanded}
-          aria-controls={listId}
+          aria-controls={expanded ? listId : undefined}
           aria-autocomplete="list"
           aria-activedescendant={activeId}
           aria-describedby={statusId}
@@ -212,44 +212,34 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
           onChange={handleInput}
           onKeyDown={handleKeyDown}
           onFocus={() => {
-            if (items.length > 0 && !recognized && searched === value.trim()) setOpen(true);
+            if (items.length > 0 && searched === value.trim()) setOpen(true);
           }}
           onBlur={() => {
             setOpen(false);
             setActive(-1);
           }}
         />
-        {loading ? (
-          <span className="med-name__spinner" aria-hidden="true" />
-        ) : recognized ? (
-          <span className="med-name__badge">✓ Recognized</span>
-        ) : null}
-
-        <ul
-          id={listId}
-          role="listbox"
-          aria-label="Medication suggestions"
-          className="med-name__list"
-          hidden={!expanded}
-        >
-          {expanded &&
-            items.map((s, i) => (
+        {loading && <span className="spinner" aria-hidden />}
+        {expanded && (
+          <ul ref={animatesOut} id={listId} role="listbox" aria-label="Medication suggestions" className="select-list">
+            {items.map((s, i) => (
               <li
                 key={`${s.name}|${s.route ?? ''}|${i}`}
                 id={`${listId}-opt-${i}`}
                 role="option"
                 aria-selected={i === active}
-                className={`med-name__option${i === active ? ' is-active' : ''}`}
+                className={`select-option${i === active ? ' is-active' : ''}`}
                 // Keep focus in the input so blur doesn't close the list before the click lands.
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => selectSuggestion(s)}
                 onMouseMove={() => i !== active && setActive(i)}
               >
-                <span className="med-name__option-name">{s.name}</span>
-                {s.route && <span className="med-name__option-route">{s.route}</span>}
+                <span>{s.name}</span>
+                {s.route && <span className="muted">{s.route}</span>}
               </li>
             ))}
-        </ul>
+          </ul>
+        )}
       </div>
 
       <div id={statusId} className="visually-hidden" role="status" aria-live="polite">
@@ -257,37 +247,15 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
       </div>
 
       {showSpellings && (
-        <div className="med-name__spell">
-          <span className="med-name__spell-label">Did you mean:</span>
+        <div className="medname-spell">
+          Did you mean
           {spellings.map((word) => (
-            <button key={word} type="button" className="med-name__spell-btn" onClick={() => applySpelling(word)}>
+            <button key={word} type="button" className="btn btn-sm" onClick={() => applySpelling(word)}>
               {word}
             </button>
           ))}
-          <span className="med-name__spell-label">?</span>
-        </div>
-      )}
-
-      {recognized && picked && picked.strengths.length > 0 && (
-        <div className="med-name__strengths" role="group" aria-label="Choose a strength">
-          <div className="field-hint">Choose a strength</div>
-          <div className="med-name__strength-row">
-            {picked.strengths.map((s) => (
-              <button
-                key={s.rxcui}
-                type="button"
-                className={`chip med-name__strength${strengthRxcui === s.rxcui ? ' is-selected' : ''}`}
-                aria-pressed={strengthRxcui === s.rxcui}
-                onClick={() => selectStrength(s)}
-              >
-                {s.label}
-              </button>
-            ))}
-          </div>
         </div>
       )}
     </div>
   );
 }
-
-export default MedicationNameInput;

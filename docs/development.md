@@ -128,12 +128,29 @@ Other devices remove their copies and sign out when they next see the marker, in
 - **Rules:** they allow `meds`, `logs` and `meta` for the owner only; accept medications only encrypted (or as a final deletion marker); check every dose log written to a shard document is encrypted; refuse new data once an account is being deleted; and keep a finished deletion marker for good. They were tested in the Firestore emulator. Publish them before deploying a version of the app that writes shard documents. To change them, edit [`firebase/firestore.rules`](../firebase/firestore.rules) and publish it in **Firebase console → Firestore → Rules** (or with `npx firebase-tools deploy --only firestore:rules --project sign-in-for-med`).
 - **Cost:** it stays within the free Spark plan for personal use (50k reads and 20k writes a day).
 
+## Interface
+
+- **Layout:** from 1040px wide, Today stays on the left and the medications (or whatever is open) are on the right. Narrower screens show one at a time, chosen from the bar at the bottom.
+- **Panes, not pop-ups:** a medication, the add/edit form, notifications, encryption and backups open in the page (`Pane`). Only signing out and deleting use a pop-up (`Modal`). Switching tabs keeps an unfinished form (`drafts` in `App.tsx`, in memory only and cleared when the account locks). Closing a form that has changes asks before discarding them.
+- **Missed doses:** a dose from before its medication was added (`createdAt`) never counts as missed. It shows only in the medication's Doses tab, where it can still be marked taken.
+- **Motion:** what animates in animates out. Give it `ref={animatesOut}` (`src/lib/leave.ts`): the view closes at once and a copy plays its entrance backwards. Look up open views with `openElements`, which leaves those copies out.
+- **Today:** doses that share a reminder are one group, and groups never change places. A finished group folds to one line where it is, once you pause after logging its last dose. The groups ignore taps while they move, so a tap can't land on another medication.
+- **After midnight:** last night's doses that aren't logged stay in Today until they count as missed (`lateDoses`). Logged after midnight, they stay as long, so they can be undone.
+- **Scrolling:** the browser's page scroll bar is hidden, because it takes width from the page and shifts it. `src/lib/scrollbar.ts` draws one over the side padding, between the header and the bottom bar. The page itself still scrolls natively.
+- **Back:** the browser's Back closes the open view, one level at a time (`useBackButton`), by sending it Escape. A view that must ask first, or can't close yet, only has to handle Escape.
+- **Text size:** font sizes and line heights are in `rem`, so the browser's text size setting works. Check 200% on a 360px screen.
+- **Styles:** use the variables in `src/styles/tokens.css`, which also hold the dark colors. The sign-in and first-paint styles must stay in the startup CSS, because `index.html` paints the same markup before the app loads: change both together. Styles for panes load with them.
+- **Icons:** no emojis. `Icon` holds the interface icons. `MedIcon` picks a medication's drawing from its form, or shows its first letter when the form isn't known.
+- **Pickers:** computers get the app's own time and date pickers; touch screens get the device's.
+- **App icon:** `public/icons/icon.svg` is the source. The PNGs are the same drawing without the rounded corners, because phones cut their own.
+
 ## Project layout
 
 ```
 shared/        types + schedule engine (used by client and server)
 src/lib/       store, auth (Google), push client, drug lookup, vault (encryption), dose helpers
 src/components UI: tiles, detail, form, schedule editor, notifications, export/import
+src/styles/    design tokens (tokens.css) and the styles built on them
 server/        Express + web-push reminder server
 worker/        Cloudflare Worker port of the reminder server (Durable Object + Web Push)
 public/        service worker, manifest, icons, Cloudflare _headers template, 404 page

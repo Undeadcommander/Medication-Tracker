@@ -538,6 +538,7 @@ async function lookupLabel(
   return null;
 }
 
+/** What the databases know about a medication. Throws if they couldn't be reached. */
 export async function fetchDrugInfo(name: string, rxcui?: string, signal?: AbortSignal): Promise<DrugInfo> {
   if (signal?.aborted) throw abortError();
   const searchName = cleanName(name);
@@ -579,6 +580,9 @@ export async function fetchDrugInfo(name: string, rxcui?: string, signal?: Abort
       ),
     ),
   ]);
+
+  // Nothing found, but something couldn't be reached: that doesn't mean the medication is unknown.
+  if (failures.count && !resolvedRxcui && !label) throw new Error("Couldn't reach the drug databases");
 
   const drugClasses = dedupeCI(classLists.flatMap((l) => l ?? [])).slice(0, 4);
   const genericName = genericFromRxnorm ?? (label?.genericName ? titleCase(label.genericName) : undefined);

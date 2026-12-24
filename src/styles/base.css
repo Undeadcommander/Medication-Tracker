@@ -1,4 +1,4 @@
-/* Base element styles and shared primitives: .btn, .field, .input, .modal, .card, .chip */
+/* Base element styles and shared primitives: .btn, .field, .input, .card, .chip, .alert, .modal */
 *,
 *::before,
 *::after {
@@ -11,14 +11,45 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font);
-  font-size: 16px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
 }
 
-h1, h2, h3, h4 {
+/* The page's scroll bar is drawn by src/lib/scrollbar.ts. Anything else that scrolls gets a thin one. */
+html {
+  scrollbar-width: none;
+}
+html::-webkit-scrollbar {
+  display: none;
+}
+body * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+}
+
+h1,
+h2,
+h3,
+h4 {
   line-height: 1.2;
   margin: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+button:disabled {
+  cursor: default;
 }
 
 a {
@@ -26,7 +57,7 @@ a {
 }
 
 :focus-visible {
-  outline: 2px solid var(--focus);
+  outline: 3px solid var(--primary);
   outline-offset: 2px;
 }
 
@@ -43,117 +74,158 @@ a {
   color: var(--text-muted);
 }
 
+.icon {
+  display: block;
+  flex: none;
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-height: 40px;
-  padding: 8px 16px;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 1.5px solid var(--edge);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
-  font: inherit;
   font-weight: 600;
-  font-size: 0.95rem;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, transform 0.05s;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  white-space: nowrap;
+  transition:
+    transform 0.12s,
+    background-color 0.2s;
 }
-.btn:hover {
+.btn:hover:not(:disabled) {
   background: var(--surface-2);
 }
-.btn:active {
-  transform: translateY(1px);
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 .btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+  opacity: 0.45;
 }
 .btn-primary {
+  border-color: transparent;
   background: var(--primary);
-  border-color: var(--primary);
   color: var(--primary-contrast);
 }
-.btn-primary:hover {
+.btn-primary:hover:not(:disabled) {
   background: var(--primary-hover);
-  border-color: var(--primary-hover);
 }
 .btn-danger {
-  color: var(--danger);
-  border-color: var(--danger);
-  background: transparent;
+  border-color: transparent;
+  background: var(--danger-solid);
+  color: var(--danger-solid-text);
 }
-.btn-danger:hover {
-  background: var(--danger-soft);
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger-solid) 88%, #000);
 }
 .btn-ghost {
+  padding: 0 10px;
   border-color: transparent;
-  background: transparent;
+  color: var(--text-muted);
+}
+.btn-text {
+  padding: 0 10px;
+  border-color: transparent;
+  color: var(--primary);
+}
+.btn-lg {
+  min-height: 48px;
+  padding: 0 20px;
+  font-size: 1rem;
 }
 .btn-sm {
-  min-height: 32px;
-  padding: 4px 10px;
-  font-size: 0.85rem;
+  padding: 0 14px;
+  font-size: 0.875rem;
 }
 .btn-icon {
-  width: 40px;
+  flex: none;
+  width: 44px;
   padding: 0;
+  border-color: transparent;
+}
+.btn-wide {
+  width: 100%;
+}
+.btn-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: 600;
+  text-decoration: underline;
+}
+.btn-link:disabled {
+  opacity: 0.6;
 }
 
 /* Form fields */
 .field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  min-width: 0;
+  gap: 8px;
 }
 .field > label,
 .field-label {
   font-weight: 600;
-  font-size: 0.9rem;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
 }
 .field-hint {
-  font-size: 0.82rem;
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   color: var(--text-muted);
 }
-.input,
-.select,
-.textarea {
+.input {
   width: 100%;
-  min-height: 42px;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
+  height: 48px;
+  padding: 0 14px;
+  border: 1.5px solid var(--edge);
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--text);
-  font: inherit;
+  /* 16px or larger, or iPhone zooms the page when the field is tapped. */
+  font-size: 1rem;
+  transition: border-color 0.15s;
 }
-.textarea {
+.input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+textarea.input {
+  height: 84px;
   min-height: 84px;
+  padding: 12px 14px;
+  line-height: 1.375rem;
   resize: vertical;
 }
+.input:focus {
+  border-color: var(--primary);
+}
+.input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
 /* iOS Safari sizes date/time inputs to their native control, ignoring width: 100%, so they spill
-   out of their column and push the dialog wider than the screen. (-webkit-touch-callout: iOS only.) */
+   out of their column and push the page wider than the screen. (-webkit-touch-callout: iOS only.) */
 @supports (-webkit-touch-callout: none) {
   .input[type='date'],
   .input[type='time'] {
     -webkit-appearance: none;
     appearance: none;
-    display: block;
+    display: flex;
+    align-items: center;
     min-width: 0;
     max-width: 100%;
   }
   .input::-webkit-date-and-time-value {
     text-align: left;
   }
-}
-.input:focus,
-.select:focus,
-.textarea:focus {
-  outline: none;
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px var(--primary-soft);
 }
 
 .card {
@@ -164,36 +236,63 @@ a {
 }
 
 .chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 10px;
-  border-radius: 999px;
+  padding: 3px 10px;
+  border-radius: 99px;
   background: var(--surface-2);
   color: var(--text-muted);
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
   font-weight: 600;
+  white-space: nowrap;
 }
-
-.alert {
-  padding: 10px 14px;
-  border-radius: var(--radius-sm);
-  font-size: 0.9rem;
-}
-.alert-error {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-.alert-warning {
+.chip-warn {
   background: var(--warning-soft);
   color: var(--warning);
 }
+
+/* Messages: an icon, the text, and buttons under it (beside it when .alert-wide has the room). */
+.alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  text-align: left;
+}
+.alert-body {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.alert .btn:not(.btn-danger) {
+  border-color: currentColor;
+  background: transparent;
+  color: inherit;
+}
+.alert-error {
+  background: var(--danger-soft);
+  color: var(--danger-soft-text);
+}
+.alert-warning {
+  background: var(--warning-soft);
+  color: var(--warning-soft-text);
+}
 .alert-success {
   background: var(--success-soft);
-  color: var(--success);
+  color: var(--success-soft-text);
 }
 
-/* Modal: use <Modal> from src/components/Modal.tsx */
+/* Pop-up for signing out and deleting: use <Modal> from src/components/Modal.tsx */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -202,43 +301,60 @@ a {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgb(0 0 0 / 0.45);
+  background: var(--scrim);
+  animation: fade 0.16s ease-out;
 }
 .modal {
   width: 100%;
-  max-width: 640px;
+  max-width: 480px;
   max-height: calc(100dvh - 32px);
   overflow: auto;
+  padding: 22px 24px 24px;
   background: var(--surface);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-lg);
+  border-radius: 16px;
+  box-shadow: 0 24px 64px rgb(6 28 24 / 0.35);
+  animation: drop 0.16s ease-out;
+}
+.modal:focus {
+  outline: none;
 }
 .modal-header {
-  position: sticky;
-  top: 0;
-  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 16px 20px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  margin-bottom: 16px;
 }
-/* A long medication name ("Edit Amlodipine/Benazepril…") wraps instead of widening the dialog. */
 .modal-header h2 {
   min-width: 0;
+  font-size: 1.5rem;
+  letter-spacing: -0.015em;
   overflow-wrap: anywhere;
 }
+.modal-header .btn-icon {
+  margin-right: -10px;
+}
 .modal-body {
-  padding: 20px;
+  display: grid;
+  gap: 16px;
+}
+.modal-body p,
+.modal-body ul {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.375rem;
+}
+.modal-body ul {
+  display: grid;
+  gap: 4px;
+  padding-left: 20px;
 }
 .modal-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 8px;
-  padding: 14px 20px;
-  border-top: 1px solid var(--border);
+  gap: 10px;
+  margin-top: 22px;
 }
 @media (max-width: 560px) {
   .modal-backdrop {
@@ -247,32 +363,133 @@ a {
   }
   .modal {
     max-height: 92dvh;
-    border-radius: var(--radius) var(--radius) 0 0;
     /* The sheet sits on the bottom edge: keep its buttons above the iPhone home indicator. */
-    padding-bottom: env(safe-area-inset-bottom);
+    padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
+    border-radius: 18px 18px 0 0;
+    animation: sheet 0.22s var(--ease);
+  }
+  .modal-header h2 {
+    font-size: 1.375rem;
   }
 }
 
-/* Spinner: inherits the text color. Pair it with visible text (it's aria-hidden). */
+/* Spinner. Pair it with visible text (it's aria-hidden). */
 .spinner {
-  display: inline-block;
+  display: block;
   flex: none;
-  width: 1em;
-  height: 1em;
-  border: 2px solid currentColor;
-  border-right-color: transparent;
+  width: 20px;
+  height: 20px;
+  border: 2.5px solid var(--edge);
+  border-top-color: var(--primary);
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
-  vertical-align: -0.125em;
-  opacity: 0.8;
 }
+
+/* A switch: <input type="checkbox" role="switch" class="switch">. Its box is 44px tall to tap. */
+.switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 52px;
+  height: 44px;
+  margin: 0;
+  border-radius: 99px;
+  background: transparent;
+  cursor: pointer;
+}
+.switch::before {
+  content: '';
+  position: absolute;
+  inset: 6px 0;
+  border-radius: 99px;
+  background: var(--edge);
+  transition: background-color 0.2s;
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 10px;
+  left: 4px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--knob);
+  transition: transform 0.2s;
+}
+.switch:checked::before {
+  background: var(--primary);
+}
+.switch:checked::after {
+  transform: translateX(20px);
+}
+
 @keyframes spin {
   to {
-    transform: rotate(360deg);
+    transform: rotate(1turn);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .spinner {
-    animation-duration: 2.4s;
+@keyframes fade {
+  from {
+    opacity: 0;
   }
+}
+@keyframes drop {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+@keyframes sheet {
+  from {
+    opacity: 0;
+    transform: translateY(40px);
+  }
+}
+@keyframes pane {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+/* A copy of something that just closed (see src/lib/leave.ts): its entrance, backwards. */
+[data-leaving],
+[data-leaving] > .modal {
+  /* (Over each one's own `animation`, wherever that's set.) */
+  animation-duration: 0.16s !important;
+  animation-direction: reverse !important;
+  animation-fill-mode: both !important;
+  pointer-events: none;
+}
+[data-leaving] :not(.modal, .spinner) {
+  animation: none;
+}
+.leaving-pane {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  overflow: hidden;
+  border-radius: var(--radius);
+  animation: pane 0.16s ease-in;
+}
+.leaving-pane.is-replaced {
+  animation-name: fade;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+  .spinner {
+    animation-duration: 2.4s !important;
+  }
+}
+
+/* Headings only take the focus when the view changes, to be read out. */
+:is(h2, h3)[tabindex='-1']:focus {
+  outline: none;
 }

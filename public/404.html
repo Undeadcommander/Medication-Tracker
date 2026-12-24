@@ -10,10 +10,75 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex" />
     <meta name="darkreader-lock" />
+    <meta name="color-scheme" content="light dark" />
     <title>Not found · Dosely</title>
+    <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+    <!-- The colors are the app's (src/styles/tokens.css), whose own file has a new name in every build. -->
+    <style>
+      body {
+        display: grid;
+        place-items: center;
+        box-sizing: border-box;
+        min-height: 100dvh;
+        margin: 0;
+        padding: 24px 20px;
+        background: #f5f7f6;
+        color: #13201d;
+        font: 16px/1.45 system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+        text-align: center;
+      }
+      main {
+        max-width: 356px;
+      }
+      h1 {
+        margin: 16px 0 0;
+        font-size: 28px;
+        line-height: 1.2;
+        letter-spacing: -0.015em;
+      }
+      p {
+        margin: 8px 0 24px;
+        color: #566661;
+      }
+      a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 50px;
+        padding: 0 22px;
+        border-radius: 10px;
+        background: #0f766e;
+        color: #fff;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      a:focus-visible {
+        outline: 3px solid #0f766e;
+        outline-offset: 2px;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #0e1513;
+          color: #e6eeec;
+        }
+        p {
+          color: #9daea9;
+        }
+        a {
+          background: #2dd4bf;
+          color: #062421;
+        }
+        a:focus-visible {
+          outline-color: #2dd4bf;
+        }
+      }
+    </style>
   </head>
   <body>
-    <h1>Page not found</h1>
-    <p>This page doesn't exist. Check the address, or open Dosely from your Home Screen or bookmark.</p>
+    <main>
+      <img src="/icons/icon.svg" alt="" width="68" height="68" />
+      <h1>Page not found</h1>
+      <p>This page doesn't exist. Check the address, or go to your medications.</p>
+      <a href="/">Open Dosely</a>
+    </main>
   </body>
 </html>

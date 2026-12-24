@@ -689,6 +689,7 @@ describe('SyncEncryptionDialog regressions', () => {
         }),
       ),
     );
+    await act(async () => buttons('Change')[0]!.click());
     await act(async () => buttons('Generate a strong passphrase')[0]!.click());
     expect(fakeDoc.body.textContent).toContain('Save it in a password manager');
     const code = walkEls(fakeDoc.body, (el) => el.tagName === 'CODE' && el.className.includes('ei-generated-text'))[0];

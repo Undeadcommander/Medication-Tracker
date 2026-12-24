@@ -720,7 +720,7 @@ describe('a locked encrypted account', () => {
 
   it('offers no export or import of the data', async () => {
     await mountApp();
-    const menuItems = () => walkEls(fakeDoc.documentElement, (el) => el.getAttribute('role') === 'menuitem');
+    const menuItems = () => walkEls(fakeDoc.documentElement, (el) => el.className.includes('account-item'));
     expect(menuItems()).toHaveLength(0);
     await click(walkEls(fakeDoc.documentElement, (el) => el.getAttribute('aria-label') === `Account: ${GOOGLE_USER.name}`)[0]);
     // The menu really is open (its items are there), and it has no export, import or settings of the data.
@@ -738,7 +738,7 @@ describe('a locked encrypted account', () => {
     await unlockWith(PASS);
     expect(text()).not.toContain('Unlock cloud sync');
     expect(text()).toContain('Lisinopril');
-    expect(text()).toContain('Your medications (1)');
+    expect(text()).toContain('Your medications 1');
     await until(() => remindedMeds().includes('Lisinopril'));
     expect(remindedMeds()).toContain('Lisinopril');
   });
@@ -1297,7 +1297,7 @@ const dialogs = () => walkEls(fakeDoc.documentElement, (el) => el.getAttribute('
 /** The account menu's item `label`. */
 async function fromAccountMenu(label: string) {
   await click(walkEls(fakeDoc.documentElement, (el) => el.getAttribute('aria-label') === `Account: ${GOOGLE_USER.name}`)[0]);
-  await click(walkEls(fakeDoc.documentElement, (el) => el.getAttribute('role') === 'menuitem' && el.textContent.includes(label))[0]);
+  await click(walkEls(fakeDoc.documentElement, (el) => el.className.includes('account-item') && el.textContent.includes(label))[0]);
 }
 
 /** Mount just the store (no App), for what it does with edits. */
@@ -1657,6 +1657,7 @@ describe('dialogs when the account locks or opens (D)', () => {
     await forgetKeyHere();
     await until(() => text().includes("couldn't encrypt this device's copy"));
     expect(text()).toContain('Lisinopril');
+    expect(text()).not.toContain('End-to-end encryption is on.');
     expect(dialogs()).toHaveLength(0); // not behind a dialog
     expect(buttons('Forget key on this device')).toHaveLength(0);
     await click(buttons('Dismiss')[0]);
@@ -1666,7 +1667,7 @@ describe('dialogs when the account locks or opens (D)', () => {
   it("the encryption settings don't open again by themselves when another tab unlocks", async () => {
     await mountApp();
     await openEncryptionSettings();
-    expect(dialogs()).toHaveLength(1);
+    expect(text()).toContain('End-to-end encryption is on.');
     const stored = state.deviceKeys.get(UID)!;
     await lockFromOtherTab();
     // The other tab unlocks again.
@@ -1674,7 +1675,7 @@ describe('dialogs when the account locks or opens (D)', () => {
     await fromOtherTab({ uid: UID });
     await until(() => text().includes('Lisinopril'));
     expect(text()).toContain('Lisinopril');
-    expect(dialogs()).toHaveLength(0);
+    expect(text()).not.toContain('End-to-end encryption is on.');
   });
 });
 
@@ -1882,7 +1883,7 @@ describe('the settings alert and Retry (B)', () => {
       const prepared = await ref.api!.syncControls!.prepareSetup(PASS);
       await prepared.finish();
     });
-    await until(() => state.metaListeners.size === 1);
+    await until(() => state.metaListeners.size === 1 && ref.api!.syncStatus?.state !== 'error');
     expect(state.metaListeners.size).toBe(1);
     expect(ref.api!.syncStatus?.lock).toBe('unlocked');
     expect(ref.api!.syncStatus?.problem).toBeUndefined();
@@ -2437,7 +2438,8 @@ describe('cross-tab deletion in the app (round 3)', () => {
 
     expect(text()).toContain('Add your first medication');
     expect(text()).not.toContain('This account was deleted');
-    expect(text()).not.toContain('Sign in with Google');
+    // The guest dashboard also offers Google sign-in. Only the sign-in screen has this button.
+    expect(buttons('Continue without an account')).toHaveLength(0);
   });
 
   it('Issue 10: cloud snapshot arriving after a deletion mark is written does not enqueue, keep, or write to Firestore', async () => {

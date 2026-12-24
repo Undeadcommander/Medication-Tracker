@@ -1,0 +1,51 @@
+/* The page's scroll bar (src/lib/scrollbar.ts). The page's side padding is at least 16px: it stays within that. */
+.scrollbar {
+  position: fixed;
+  right: 0;
+  z-index: 14;
+  width: 14px;
+  margin: 4px 0;
+  visibility: hidden;
+  touch-action: none;
+}
+.scrollbar.is-needed {
+  visibility: visible;
+}
+.scrollbar > div {
+  position: relative;
+}
+.scrollbar > div::after {
+  content: '';
+  position: absolute;
+  inset: 0 3px 0 5px;
+  border-radius: 99px;
+  background: var(--edge);
+  forced-color-adjust: none;
+  transition: background-color 0.15s;
+}
+.scrollbar:hover > div::after,
+.scrollbar.is-dragged > div::after {
+  background: var(--dot);
+}
+@media (forced-colors: active) {
+  .scrollbar > div::after {
+    background: ButtonText;
+  }
+}
+/* Touch screens: only shown while scrolling, and never in the way of a finger. */
+@media (hover: none), (pointer: coarse) {
+  .scrollbar {
+    width: 9px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.3s;
+  }
+  .scrollbar.is-scrolling {
+    opacity: 1;
+    transition-duration: 0.1s;
+  }
+  .scrollbar > div::after {
+    inset: 0 3px;
+    background: var(--dot);
+  }
+}

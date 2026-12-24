@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { AppData, DoseStatus, Medication } from '../shared/types';
 import { AccountMenu } from './components/AccountMenu';
 import {
@@ -12,8 +12,12 @@ import {
   SignOutDialog,
   SyncEncryptionDialog,
 } from './components/lazyDialogs';
+import { Alert, Icon } from './components/Icon';
+import type { MedFormDraft } from './components/MedForm';
+import { MedIcon } from './components/MedIcon';
 import { MedGrid } from './components/MedTile';
 import { TodayPanel } from './components/TodayPanel';
+import { startBackButton, useBackButton } from './lib/useBackButton';
 import { clearSession, completeRedirectSignIn, lastSignInAttempt, loadSession, saveSession, signOut, watchAuth, type User } from './lib/auth';
 import { encryptionMarker } from './lib/encryptionMarker';
 import {
@@ -174,6 +178,7 @@ const DELETED_NOTICE = 'This account was deleted, so it was signed out in this t
 type Shown = { user: User; mark: string | null };
 
 export default function App() {
+  useEffect(startBackButton, []);
   const [shown, setShown] = useState<Shown | null>(() => {
     const saved = loadSession();
     if (!saved) return null;
@@ -383,7 +388,7 @@ export default function App() {
           off = push.onServiceWorkerMessage((msg) => void push.queuePendingTake(msg.medId, msg.scheduledFor));
           if (take && at) {
             void push.queuePendingTake(take, at);
-            history.replaceState(null, '', location.pathname);
+            history.replaceState(history.state, '', location.pathname);
           }
         })
         .catch(() => {});
@@ -613,6 +618,13 @@ function Tracker({
     mark,
   );
   const [dialog, setDialog] = useState<Dialog>(null);
+  const [tab, setTab] = useState<'today' | 'meds'>('today');
+  useBackButton(!dialog ? 0 : dialog.kind === 'edit' || dialog.kind === 'schedule' ? 2 : 1, () =>
+    setDialog((d) => (d?.kind === 'edit' || d?.kind === 'schedule' ? { kind: 'detail', id: d.id } : null)),
+  );
+  // Only in this unlocked session. Switching tabs can interrupt an edit, while closing it
+  // explicitly discards it. MedForm checks the version again before restoring an edit.
+  const drafts = useRef(new Map<string, MedFormDraft>());
   // What the inline unlock asked to show next (see onUnlocked below), until it can be shown.
   const [afterUnlock, setAfterUnlock] = useState<{ next: 'recovered' | 'setup-done' | null } | null>(null);
   // Signing out or deleting the account is under way in its dialog: an unlock finishing meanwhile
@@ -766,6 +778,8 @@ function Tracker({
     const leaving = wasOpen.current;
     wasOpen.current = false;
     setLastSync(null);
+    drafts.current.clear();
+    setTab('today');
     // (The encryption settings too: they'd come back by themselves if another tab unlocks. Forgetting
     // the key from them closes them; if that fails, lockError says so, see below.)
     setDialog((d) => (d?.kind === 'signout' || d?.kind === 'delete' ? d : null));
@@ -793,11 +807,13 @@ function Tracker({
   }, [notifMeds, syncTick]);
 
   const onSave = (med: Medication, supplyShownAs?: number) => {
+    drafts.current.delete(formKey);
     saveMedication(med, supplyShownAs);
     setDialog({ kind: 'detail', id: med.id });
   };
 
   const onImport = (incoming: AppData, mode: 'merge' | 'replace') => {
+    drafts.current.clear();
     if (mode === 'replace') return replaceData(incoming);
     void import('./lib/mergeData')
       .then(({ mergeAppData }) => replaceData(mergeAppData(getData(), incoming)))
@@ -808,6 +824,41 @@ function Tracker({
   const detailMed = dialog?.kind === 'detail' ? findMed(dialog.id) : undefined;
   const editMed = dialog?.kind === 'edit' || dialog?.kind === 'schedule' ? findMed(dialog.id) : undefined;
 
+  const formKey = editMed ? `${dialog?.kind}:${editMed.id}` : 'add';
+  const showPane = Boolean(editMed || detailMed || (dialog && !busyDialog && !('id' in dialog)));
+  const showMain = showPane || tab === 'meds';
+  const openAdd = () => setDialog({ kind: 'add' });
+  const showTab = (next: typeof tab) => {
+    setDialog(null);
+    setTab(next);
+  };
+  // A pane replaces a potentially long list: it starts at its heading, and closing it goes back to
+  // the same place in the list (and, for the keyboard, to the medication it was opened from).
+  const screen = showPane ? (detailMed ? `detail:${detailMed.id}` : (dialog?.kind ?? tab)) : tab;
+  const screenRef = useRef<string>(screen);
+  const listScroll = useRef<Partial<Record<string, number>>>({});
+  useEffect(() => {
+    const remember = () => {
+      if (screenRef.current === 'today' || screenRef.current === 'meds') listScroll.current[screenRef.current] = window.scrollY;
+    };
+    window.addEventListener('scroll', remember, { passive: true });
+    return () => window.removeEventListener('scroll', remember);
+  }, []);
+  useLayoutEffect(() => {
+    const from = screenRef.current;
+    if (from === screen) return;
+    screenRef.current = screen;
+    window.scrollTo?.(0, listScroll.current[screen] ?? 0);
+    if (from.startsWith('detail:') && !showPane) {
+      // Its card; or, once deleted, the heading of what's on screen (one that's hidden can't take the focus).
+      for (const id of [`med-${from.slice('detail:'.length)}`, 'meds-title', 'today-title', 'empty-title']) {
+        const el = document.getElementById(id);
+        el?.focus({ preventScroll: true });
+        if (el && document.activeElement === el) break;
+      }
+    }
+  }, [screen, showPane]);
+
   // index.html paints this greeting (and the header, and "Loading…") before the app starts: keep it in step.
   const greeting = (() => {
     const h = now.getHours();
@@ -815,6 +866,8 @@ function Tracker({
     const part = h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
     return first ? `${part}, ${first}` : part;
   })();
+
+  const today = now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
 
   const signOutDialog = dialog?.kind === 'signout' && (
     <SignOutDialog
@@ -857,12 +910,9 @@ function Tracker({
   const isOpen = access === 'open';
   // Forgetting the key failed, or another tab locked the account first: shown open or locked, until dismissed.
   const lockAlert = lockError && (
-    <div className="alert alert-error alert-dismissible" role="alert">
-      <span>{lockError}</span>
-      <button type="button" className="btn btn-sm btn-ghost" onClick={dismissLockError}>
-        Dismiss
-      </button>
-    </div>
+    <Alert kind="error" role="alert" wide actions={<button type="button" className="btn btn-sm" onClick={dismissLockError}>Dismiss</button>}>
+      {lockError}
+    </Alert>
   );
   // The account's encryption settings stopped being watched (connection lost, or the cloud refused
   // them) after they'd been read: shown locked or open, with a way to try again.
@@ -875,7 +925,16 @@ function Tracker({
       ? syncStatus.problem
       : null;
   const settingsAlert = settingsProblem && (
-    <div className="alert alert-error alert-dismissible" role="alert">
+    <Alert
+      kind="error"
+      role="alert"
+      wide
+      actions={
+        <button type="button" className="btn btn-sm" onClick={() => syncControls?.retry()} disabled={!syncControls}>
+          Retry
+        </button>
+      }
+    >
       <span>
         <strong>{settingsProblem === 'connection' ? "Can't reach cloud sync." : "Cloud sync can't check this account's encryption settings."}</strong>{' '}
         {settingsProblem === 'access' && syncStatus?.problemMessage ? `${syncStatus.problemMessage} ` : ''}
@@ -886,14 +945,17 @@ function Tracker({
             : "Until Dosely reconnects, syncing with your other devices may be paused, and encryption changes made on them (like a new passphrase) won't be noticed here. Your data on this device is safe."}{' '}
         {settingsProblem === 'connection' ? "Dosely tries again when you're back online, or you can retry now." : 'You can retry now.'}
       </span>
-      <button type="button" className="btn btn-sm btn-ghost" onClick={() => syncControls?.retry()} disabled={!syncControls}>
-        Retry
-      </button>
-    </div>
+    </Alert>
   );
 
   // Encrypted sync that isn't unlocked on this device (or not known yet not to be encrypted): none
   // of the account's data is loaded, so there's only unlocking it, or signing out.
+  const loading = (
+    <p className="sync-note" role="status">
+      <span className="spinner" aria-hidden />
+      Loading…
+    </p>
+  );
   const lockedContent = (() => {
     if (isOpen) return null;
     const offlineNote = 'Dosely needs to reach the cloud once to check whether this account is end-to-end encrypted before opening it.';
@@ -939,16 +1001,7 @@ function Tracker({
       );
     }
     if (access === 'checking') {
-      // While still reading this device's stored key from IndexedDB, show the same calm "Loading…"
-      // indicator as index.html instead of flashing "Checking cloud sync… You're offline."
-      if (!syncStatus || syncStatus.checkingLocalKey) {
-        return (
-          <p className="sync-note" role="status">
-            <span className="spinner" aria-hidden />
-            Loading…
-          </p>
-        );
-      }
+      if (!syncStatus || syncStatus.checkingLocalKey) return loading;
       return (
         <section className="empty card" role="status">
           <span className="spinner" aria-hidden />
@@ -971,59 +1024,117 @@ function Tracker({
     );
   })();
 
-  // One tree whether open or not, so the sign-out and deletion dialogs (in the same place in both)
-  // stay mounted, with whatever they're doing, when the account locks or opens.
+  // Still reading this device's stored key: the page stays exactly as index.html painted it, instead
+  // of flashing the locked layout or "Checking cloud sync… You're offline."
+  const starting = checkingLocalKey && !locking && syncStatus?.state !== 'error';
+
+  const empty = cloudSyncing ? (
+    <section className="empty card" role="status">
+      <span className="spinner" aria-hidden />
+      <h2>Syncing your medications…</h2>
+      <p className="muted">Getting your medications and dose history from your other devices. This can take a few seconds the first time.</p>
+    </section>
+  ) : (
+    <section className="empty card">
+      {cloudOffline ? (
+        <>
+          <div className="empty-icon"><Icon name="offline" size={28} /></div>
+          <h2>Waiting for a connection</h2>
+          <p className="muted">
+            Your medications from your other devices will appear here once you're back online. Anything you add now
+            is saved on this device and syncs later.
+          </p>
+        </>
+      ) : (
+        <>
+          <div className="empty-trio" aria-hidden>
+            <MedIcon name="" form="Capsule" color="#0f766e" size={54} />
+            <MedIcon name="" form="Tablet" color="#db2777" size={54} />
+            <MedIcon name="" form="Softgel" color="#ca8a04" size={54} />
+          </div>
+          <h2 id="empty-title" tabIndex={-1}>Add your first medication</h2>
+          <p className="muted">Start typing a name and Dosely recognizes it, fills in its strengths and pulls up what it's for.</p>
+        </>
+      )}
+      <button type="button" className="btn btn-primary" onClick={openAdd}>
+        <Icon name="plus" /> Add medication
+      </button>
+    </section>
+  );
+
+  // Keep sign-out and deletion mounted when the account locks or opens.
   return (
     <div className="app">
       <header className="topbar">
-        <div className="brand">
-          <img src={`${import.meta.env.BASE_URL}icons/icon.svg`} alt="" width={32} height={32} />
-          <span>Dosely</span>
-        </div>
-        <div className="topbar-actions">
-          {isOpen && (
-            <button type="button" className="btn btn-primary" aria-label="Add medication" onClick={() => setDialog({ kind: 'add' })}>
-              <span aria-hidden>＋</span>
-              <span className="hide-sm" aria-hidden>
-                Add medication
-              </span>
-            </button>
-          )}
-          <AccountMenu
-            syncStatus={syncStatus}
-            user={user}
-            onNotifications={isOpen ? () => setDialog({ kind: 'notifications' }) : undefined}
-            onExportImport={isOpen ? () => setDialog({ kind: 'vault' }) : undefined}
-            onEncryption={isOpen && syncUid ? () => setDialog({ kind: 'encryption' }) : undefined}
-            onSignOut={onSignOutChosen}
-            onDeleteAccount={() => setDialog({ kind: 'delete' })}
-          />
+        <div className="topbar-in">
+          <div className="brand">
+            <img src={`${import.meta.env.BASE_URL}icons/icon.svg`} alt="" width={34} height={34} />
+            <span>Dosely</span>
+          </div>
+          <div className="topbar-actions">
+            {isOpen && loaded && (
+              <button type="button" className="btn btn-primary add-med" onClick={openAdd}>
+                <Icon name="plus" /> Add medication
+              </button>
+            )}
+            <AccountMenu
+              syncStatus={syncStatus}
+              user={user}
+              onNotifications={isOpen ? () => setDialog({ kind: 'notifications' }) : undefined}
+              onExportImport={isOpen && loaded ? () => setDialog({ kind: 'vault' }) : undefined}
+              onEncryption={isOpen && syncUid ? () => setDialog({ kind: 'encryption' }) : undefined}
+              onSignOut={onSignOutChosen}
+              onDeleteAccount={() => setDialog({ kind: 'delete' })}
+            />
+          </div>
         </div>
       </header>
 
-      {!isOpen ? (
-        <main className="content" key="locked">
+      {starting ? (
+        <main className="content is-open" key="starting" data-show="today">
+          {lockAlert && <div className="alerts">{lockAlert}</div>}
+          <div className="hello">
+            <h1>{greeting}</h1>
+            <p>{today}</p>
+          </div>
+          <div className="side">{loading}</div>
+        </main>
+      ) : !isOpen ? (
+        <main className="content is-locked" key="locked">
           <h1 className="visually-hidden">Dosely</h1>
           {lockAlert}
           {settingsAlert}
           {lockedContent}
-          <div className="lock-footer">
-            <button type="button" className="btn btn-ghost" onClick={onSignOutChosen}>
-              ↪ Sign out
-            </button>
-          </div>
+          <button type="button" className="btn btn-ghost" onClick={onSignOutChosen}>
+            <Icon name="out" /> Sign out
+          </button>
         </main>
       ) : (
-        <main className="content" key="open">
-          <div className="page-head">
+        <main className="content is-open" key="open" data-show={showMain ? 'main' : 'today'}>
+          <div className="alerts">
+            {lockAlert}
+            {settingsAlert}
+            {saveError && (
+              <Alert kind="error" role="alert" wide>
+                Couldn't save to this device's storage. Free up space or leave private browsing, and export a backup.
+              </Alert>
+            )}
+            {cloudError && !settingsAlert && (
+              <Alert kind="error" role="alert" wide>
+                {cloudError} Your medications from your other devices will appear once sync reconnects.
+              </Alert>
+            )}
+          </div>
+          <div className="hello">
             <h1>{greeting}</h1>
-            <p className="muted">
-              {now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}
-            </p>
+            <p>{today}</p>
             {meds.length > 0 && (showSyncNote || cloudOffline) && (
               <p className="sync-note" role="status">
                 {cloudOffline ? (
-                  "Offline: showing what's saved on this device."
+                  <>
+                    <Icon name="offline" size={18} />
+                    Offline: showing what's saved on this device.
+                  </>
                 ) : (
                   <>
                     <span className="spinner" aria-hidden />
@@ -1034,145 +1145,128 @@ function Tracker({
             )}
           </div>
 
-          {lockAlert}
-          {settingsAlert}
-
-          {saveError && (
-            <div className="alert alert-error" role="alert">
-              Couldn't save to this device's storage. Free up space or leave private browsing, and export a backup.
-            </div>
-          )}
-
-          {lock === 'needs-setup' && dialog?.kind !== 'encryption' && (
-            <div className="banner card">
-              <span>🔒 Turn on end-to-end encrypted sync to back up your data and use it on your other devices.</span>
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => setDialog({ kind: 'encryption' })}>
-                Set up
-              </button>
-            </div>
-          )}
-
-          {needsNotifSetup && (
-            <div className="banner card">
-              <span>🔔 Get reminders on this device when it's time for a dose.</span>
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => setDialog({ kind: 'notifications' })}>
-                Set up notifications
-              </button>
-            </div>
-          )}
-
-          {cloudError && !settingsAlert && (
-            <div className="alert alert-error" role="alert">
-              {cloudError} Your medications from your other devices will appear once sync reconnects.
-            </div>
-          )}
-
-          {!loaded ? (
-            <p className="sync-note" role="status">
-              <span className="spinner" aria-hidden />
-              Loading…
-            </p>
-          ) : meds.length === 0 && cloudSyncing ? (
-            <section className="empty card" role="status">
-              <span className="spinner" aria-hidden />
-              <h2>Syncing your medications…</h2>
-              <p className="muted">
-                Getting your medications and dose history from your other devices. This can take a few seconds the first
-                time.
-              </p>
-            </section>
-          ) : meds.length === 0 && cloudOffline ? (
-            <section className="empty card" role="status">
-              <div className="empty-icon" aria-hidden>
-                📡
-              </div>
-              <h2>Waiting for a connection</h2>
-              <p className="muted">
-                Your medications from your other devices will appear here once you're back online. Anything you add now
-                is saved on this device and syncs later.
-              </p>
-              <button type="button" className="btn btn-primary" onClick={() => setDialog({ kind: 'add' })}>
-                Add medication
-              </button>
-            </section>
-          ) : meds.length === 0 ? (
-            <section className="empty card">
-              <div className="empty-icon" aria-hidden>
-                💊
-              </div>
-              <h2>Add your first medication</h2>
-              <p className="muted">
-                Start typing a name and Dosely will recognize it, fill in its strengths and pull up what it's for.
-              </p>
-              <button type="button" className="btn btn-primary" onClick={() => setDialog({ kind: 'add' })}>
-                Add medication
-              </button>
-            </section>
-          ) : (
-            <>
+          <div className="side">
+            {!loaded ? (
+              loading
+            ) : meds.length ? (
               <TodayPanel meds={meds} logs={data.doseLogs} now={now} onLog={onLog} onUndo={onUndo} onOpenMed={onOpenMed} />
+            ) : (
+              <>
+                <div className="is-narrow-only">{empty}</div>
+                {!cloudSyncing && (
+                  <section className="today card today-none is-wide-only">
+                    <h2>Today</h2>
+                    <p className="muted">Your doses for the day show up here once you add a medication.</p>
+                  </section>
+                )}
+              </>
+            )}
+            {lock === 'needs-setup' && dialog?.kind !== 'encryption' && (
+              <div className="strip">
+                <Icon name="lock" />
+                <span>Turn on encrypted sync to back up your data and use it on your other devices.</span>
+                <button type="button" onClick={() => setDialog({ kind: 'encryption' })}>Set up</button>
+              </div>
+            )}
+            {needsNotifSetup && dialog?.kind !== 'notifications' && (
+              <div className="strip">
+                <Icon name="bell" />
+                <span>Get reminders when it's time for a dose.</span>
+                <button type="button" aria-label="Set up notifications" onClick={() => setDialog({ kind: 'notifications' })}>Set up</button>
+              </div>
+            )}
+            {!syncUid && loaded && (
+              <div className="strip">
+                <Icon name="user" />
+                <span>Sign in with Google to use Dosely on your other devices.</span>
+                <button type="button" onClick={onSignOutLocal}>Sign in</button>
+              </div>
+            )}
+          </div>
+
+          <div className="main">
+            {!showPane && loaded && (meds.length ? (
               <section aria-labelledby="meds-title">
-                <h2 id="meds-title" className="section-title">
-                  Your medications <span className="muted">({meds.length})</span>
+                <h2 id="meds-title" tabIndex={-1} className="section-title">
+                  Your medications <span className="muted">{meds.length}</span>
                 </h2>
                 <MedGrid meds={meds} logs={data.doseLogs} now={now} onOpen={onOpenMed} />
               </section>
-            </>
-          )}
+            ) : empty)}
+            {(dialog?.kind === 'add' || editMed) && (
+              <MedForm
+                key={formKey}
+                initial={editMed}
+                draft={drafts.current.get(formKey)}
+                onDraft={(draft) => drafts.current.set(formKey, draft)}
+                scheduleOnly={dialog?.kind === 'schedule'}
+                logs={data.doseLogs}
+                existingCount={data.medications.length}
+                onSave={onSave}
+                onClose={() => {
+                  drafts.current.delete(formKey);
+                  setDialog(editMed ? { kind: 'detail', id: editMed.id } : null);
+                }}
+              />
+            )}
+            {detailMed && (
+              <MedDetail
+                key={detailMed.id}
+                med={detailMed}
+                backTo={tab === 'today' ? 'Today' : 'Medications'}
+                logs={data.doseLogs}
+                now={now}
+                onClose={() => setDialog(null)}
+                onEdit={() => setDialog({ kind: 'edit', id: detailMed.id })}
+                onChangeSchedule={() => setDialog({ kind: 'schedule', id: detailMed.id })}
+                onDelete={() => {
+                  drafts.current.delete(`edit:${detailMed.id}`);
+                  drafts.current.delete(`schedule:${detailMed.id}`);
+                  deleteMedication(detailMed.id);
+                  setDialog(null);
+                }}
+                onToggleNotifications={(on) => saveMedication({ ...detailMed, notificationsEnabled: on })}
+                onLog={(key, status) => logDose(detailMed.id, key, status)}
+                onUndo={(key) => undoDose(detailMed.id, key)}
+              />
+            )}
+            {dialog?.kind === 'notifications' && (
+              <NotificationSettings
+                enabledMedCount={notifMeds}
+                lastSync={lastSync}
+                onStateChange={() => setSyncTick((n) => n + 1)}
+                onClose={() => setDialog(null)}
+              />
+            )}
+            {dialog?.kind === 'encryption' && (
+              <SyncEncryptionDialog
+                status={syncStatus}
+                controls={syncControls}
+                initialView={dialog.view}
+                onClose={() => setDialog(null)}
+              />
+            )}
+            {dialog?.kind === 'vault' && <ExportImportDialog data={data} onImport={onImport} onClose={() => setDialog(null)} />}
+          </div>
         </main>
       )}
 
-      {isOpen && (
-        <>
-          {dialog?.kind === 'add' && (
-            <MedForm logs={data.doseLogs} existingCount={data.medications.length} onSave={onSave} onClose={() => setDialog(null)} />
-          )}
-          {editMed && (
-            <MedForm
-              key={dialog?.kind}
-              initial={editMed}
-              scheduleOnly={dialog?.kind === 'schedule'}
-              logs={data.doseLogs}
-              existingCount={data.medications.length}
-              onSave={onSave}
-              onClose={() => setDialog({ kind: 'detail', id: editMed.id })}
-            />
-          )}
-          {detailMed && (
-            <MedDetail
-              med={detailMed}
-              logs={data.doseLogs}
-              now={now}
-              onClose={() => setDialog(null)}
-              onEdit={() => setDialog({ kind: 'edit', id: detailMed.id })}
-              onChangeSchedule={() => setDialog({ kind: 'schedule', id: detailMed.id })}
-              onDelete={() => {
-                deleteMedication(detailMed.id);
-                setDialog(null);
-              }}
-              onToggleNotifications={(on) => saveMedication({ ...detailMed, notificationsEnabled: on })}
-              onLog={(key, status) => logDose(detailMed.id, key, status)}
-              onUndo={(key) => undoDose(detailMed.id, key)}
-            />
-          )}
-          {dialog?.kind === 'notifications' && (
-            <NotificationSettings
-              enabledMedCount={notifMeds}
-              lastSync={lastSync}
-              onStateChange={() => setSyncTick((n) => n + 1)}
-              onClose={() => setDialog(null)}
-            />
-          )}
-          {dialog?.kind === 'encryption' && (
-            <SyncEncryptionDialog
-              status={syncStatus}
-              controls={syncControls}
-              initialView={dialog.view}
-              onClose={() => setDialog(null)}
-            />
-          )}
-          {dialog?.kind === 'vault' && <ExportImportDialog data={data} onImport={onImport} onClose={() => setDialog(null)} />}
-        </>
+      {isOpen && loaded && (
+        <nav className="tabbar" aria-label="Main">
+          <div className="tabbar-in">
+            <button type="button" className="tabbar-tab" aria-current={!showMain ? 'page' : undefined} onClick={() => showTab('today')}>
+              <span><Icon name="clock" size={24} /></span>
+              Today
+            </button>
+            <button type="button" className="tabbar-add" aria-label="Add medication" onClick={openAdd}>
+              <Icon name="plus" size={28} />
+            </button>
+            <button type="button" className="tabbar-tab" aria-current={showMain && dialog?.kind !== 'add' ? 'page' : undefined} onClick={() => showTab('meds')}>
+              <span><Icon name="list" size={24} /></span>
+              Medications
+            </button>
+          </div>
+        </nav>
       )}
       {deleteDialog}
       {signOutDialog}

@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { describeKeyError, type PreparedKeyChange, type SyncHandle, type SyncStatus } from '../lib/sync';
 import { looksLikeRecoveryKey, MIN_SYNC_PASSPHRASE_LENGTH, SyncCryptoError } from '../lib/syncCrypto';
-import { generatePassphrase } from '../lib/vault';
-import { Modal } from './Modal';
-import { usePassphraseStrength } from './usePassphraseStrength';
+import { Alert, Icon } from './Icon';
+import { Pane } from './Pane';
+import { CopyButton, PassphraseFields, usePassphrasePair } from './PassphraseFields';
 import './ExportImportDialog.css';
 
 interface Props {
@@ -25,130 +25,7 @@ interface Props {
 // Pieces
 // ---------------------------------------------------------------------------------------------
 
-function usePassphrasePair() {
-  const [pass, setPass] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [show, setShow] = useState(false);
-  const [generated, setGenerated] = useState(false);
-  const { strength, checking, failed, retry } = usePassphraseStrength(pass);
-  const tooShort = pass.length < MIN_SYNC_PASSPHRASE_LENGTH;
-  const mismatch = confirm.length > 0 && pass !== confirm;
-  let problem: string | null = null;
-  if (pass && tooShort) problem = `Use at least ${MIN_SYNC_PASSPHRASE_LENGTH} characters (${MIN_SYNC_PASSPHRASE_LENGTH - pass.length} more).`;
-  else if (strength && strength.score < 1) problem = 'That passphrase is too easy to guess. Try a longer one or use the generator.';
-  else if (mismatch) problem = 'The two passphrases do not match.';
-  // Never valid before the checker has rated it (still loading, or couldn't load).
-  const valid = !tooShort && strength !== null && strength.score >= 1 && pass === confirm;
-  const clear = () => {
-    setPass('');
-    setConfirm('');
-    setGenerated(false);
-  };
-  return { pass, setPass, confirm, setConfirm, show, setShow, generated, setGenerated, strength, checking, failed, retry, problem, valid, mismatch, clear };
-}
-
-function PassphraseFields({ p, label = 'Sync passphrase' }: { p: ReturnType<typeof usePassphrasePair>; label?: string }) {
-  const id = useId();
-  const [copied, setCopied] = useState<'ok' | 'fail' | null>(null);
-  const filled = p.strength ? Math.max(1, p.strength.score) : 0;
-  return (
-    <>
-      <div className="field">
-        <label htmlFor={`${id}-p`}>{label}</label>
-        <div className="ei-input-row">
-          <input
-            id={`${id}-p`}
-            className="input"
-            type={p.show ? 'text' : 'password'}
-            value={p.pass}
-            onChange={(e) => {
-              p.setPass(e.target.value);
-              p.setGenerated(false);
-            }}
-            autoComplete="new-password"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-          />
-          <button type="button" className="btn" onClick={() => p.setShow(!p.show)} aria-pressed={p.show}>
-            {p.show ? 'Hide' : 'Show'}
-          </button>
-        </div>
-        <span className="field-hint">At least {MIN_SYNC_PASSPHRASE_LENGTH} characters. Several random words work best.</span>
-      </div>
-      <div className="field">
-        <label htmlFor={`${id}-c`}>Confirm passphrase</label>
-        <input
-          id={`${id}-c`}
-          className="input"
-          type={p.show ? 'text' : 'password'}
-          value={p.confirm}
-          onChange={(e) => p.setConfirm(e.target.value)}
-          autoComplete="new-password"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          aria-invalid={p.mismatch}
-        />
-      </div>
-      <div className="ei-meter-wrap" aria-live="polite">
-        <div className="ei-meter" data-score={p.strength ? p.strength.score : -1} aria-hidden="true">
-          {[0, 1, 2, 3].map((i) => (
-            <span key={i} className={i < filled ? 'on' : ''} />
-          ))}
-        </div>
-        <span className="ei-meter-label">
-          {p.checking ? 'Checking strength…' : p.strength ? `Strength: ${p.strength.label}` : 'Strength: not set'}
-        </span>
-      </div>
-      {p.failed && (
-        <div className="alert alert-error" role="alert">
-          Couldn't load the passphrase strength check (are you offline?). A passphrase can't be accepted without it.{' '}
-          <button type="button" className="btn btn-sm" onClick={p.retry}>
-            Retry
-          </button>
-        </div>
-      )}
-      {p.problem && (
-        <div className="alert alert-warning" role="status">
-          {p.problem}
-        </div>
-      )}
-      <div>
-        <button
-          type="button"
-          className="btn"
-          onClick={() => {
-            const g = generatePassphrase();
-            p.setPass(g);
-            p.setConfirm(g);
-            p.setShow(true);
-            p.setGenerated(true);
-            setCopied(null);
-          }}
-        >
-          Generate a strong passphrase
-        </button>
-      </div>
-      {p.generated && p.pass && (
-        <div className="ei-generated" role="group" aria-label="Generated passphrase">
-          <code className="ei-generated-text">{p.pass}</code>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => navigator.clipboard.writeText(p.pass).then(() => setCopied('ok'), () => setCopied('fail'))}
-          >
-            {copied === 'ok' ? 'Copied' : 'Copy'}
-          </button>
-          <p className="field-hint ei-generated-note">
-            Save it in a password manager or write it down. You'll need it to unlock Dosely on a new device.
-            {copied === 'fail' && ' Copying was blocked, so select the text and copy it manually.'}
-          </p>
-        </div>
-      )}
-    </>
-  );
-}
+const PASSPHRASE_HINT = "You'll need it to unlock Dosely on a new device.";
 
 function printRecoveryKey(key: string) {
   const frame = document.createElement('iframe');
@@ -187,18 +64,11 @@ function downloadRecoveryKey(key: string) {
 }
 
 function RecoveryKeyCard({ recoveryKey }: { recoveryKey: string }) {
-  const [copied, setCopied] = useState<'ok' | 'fail' | null>(null);
   return (
     <div className="enc-recovery" role="group" aria-label="Recovery key">
       <code className="enc-recovery-key">{recoveryKey}</code>
       <div className="enc-actions">
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => navigator.clipboard.writeText(recoveryKey).then(() => setCopied('ok'), () => setCopied('fail'))}
-        >
-          {copied === 'ok' ? 'Copied' : 'Copy'}
-        </button>
+        <CopyButton text={recoveryKey} />
         <button type="button" className="btn btn-sm" onClick={() => downloadRecoveryKey(recoveryKey)}>
           Download
         </button>
@@ -206,16 +76,15 @@ function RecoveryKeyCard({ recoveryKey }: { recoveryKey: string }) {
           Print
         </button>
       </div>
-      {copied === 'fail' && <p className="field-hint">Copying was blocked, so write the key down instead.</p>}
     </div>
   );
 }
 
 function ErrorAlert({ error }: { error: string | null }) {
   return error ? (
-    <div className="alert alert-error" role="alert">
+    <Alert kind="error" role="alert">
       {error}
-    </div>
+    </Alert>
   ) : null;
 }
 
@@ -225,6 +94,7 @@ function ErrorAlert({ error }: { error: string | null }) {
 
 type View =
   | { kind: 'main' }
+  | { kind: 'change' }
   | { kind: 'setup-key'; prepared: PreparedKeyChange }
   | { kind: 'setup-done' }
   | { kind: 'recovered' }
@@ -245,7 +115,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
   const [useRecovery, setUseRecovery] = useState(false);
   const [confirmForget, setConfirmForget] = useState(false);
   const [resetText, setResetText] = useState('');
-  const newPass = usePassphrasePair();
+  const newPass = usePassphrasePair(MIN_SYNC_PASSPHRASE_LENGTH);
 
   const lock = status?.lock ?? 'checking';
   const opRef = useRef(0);
@@ -258,6 +128,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
   const go = (v: View) => {
     opRef.current += 1;
     setView(v);
+    setConfirmForget(false);
     setError(null);
     setSaved(false);
   };
@@ -265,6 +136,13 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     if (busy) return;
     opRef.current += 1;
     onClose();
+  };
+
+  const back = () => {
+    if (busy) return;
+    newPass.clear();
+    setResetText('');
+    go({ kind: 'main' });
   };
 
   async function run<T>(label: string, fn: () => Promise<T>): Promise<T | undefined> {
@@ -393,11 +271,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
   const formId = `${id}-form`;
   let title = 'Cloud encryption';
   let body: ReactNode;
-  let footer: ReactNode = inline ? null : (
-    <button type="button" className="btn" onClick={close} disabled={!!busy}>
-      Close
-    </button>
-  );
+  let footer: ReactNode;
   /** Inline, there's nothing to go back to: the account stays locked until it's unlocked. */
   const notNow = inline ? null : (
     <button type="button" className="btn" onClick={close} disabled={!!busy}>
@@ -405,14 +279,16 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     </button>
   );
   const busyNote = busy && (
-    <div className="alert" role="status">
+    <div className="sync-note" role="status">
+      <span className="spinner" aria-hidden />
       {busy}
     </div>
   );
 
   const saveConfirm = (
     <label className="enc-check">
-      <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />
+      <input className="visually-hidden" type="checkbox" checked={saved} disabled={!!busy} onChange={(e) => setSaved(e.target.checked)} />
+      <span className="enc-check-box"><Icon name="check" size={16} weight={3} /></span>
       <span>I've saved my recovery key somewhere safe.</span>
     </label>
   );
@@ -435,7 +311,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     const prepared = view.prepared;
     footer = (
       <>
-        <button type="button" className="btn" onClick={() => go({ kind: 'main' })} disabled={!!busy}>
+        <button type="button" className="btn" onClick={back} disabled={!!busy}>
           Cancel
         </button>
         <button
@@ -456,9 +332,9 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     title = 'Encrypted sync is on';
     body = (
       <div className="ei-panel">
-        <div className="alert alert-success" role="status">
+        <Alert kind="success" role="status">
           Your medications and dose history are now encrypted on this device before they're uploaded.
-        </div>
+        </Alert>
         <p className="ei-lead">
           On your other devices, sign in with the same Google account and enter your sync passphrase (or recovery key)
           once. Each device remembers its key until you sign out.
@@ -478,21 +354,19 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
         <RecoveryKeyCard recoveryKey={view.recoveryKey} />
       </div>
     );
-    footer = (
-      <button type="button" className="btn" onClick={() => go({ kind: 'main' })}>
-        Back
-      </button>
-    );
-  } else if (view.kind === 'recovered') {
-    title = 'Unlocked with your recovery key';
+  } else if (view.kind === 'recovered' || view.kind === 'change') {
+    const recovered = view.kind === 'recovered';
+    title = recovered ? 'Unlocked with your recovery key' : 'Change sync passphrase';
     body = (
       <div className="ei-panel">
-        <div className="alert alert-success" role="status">
-          This device is unlocked and syncing.
-        </div>
-        <p className="ei-lead">If you've forgotten your sync passphrase, set a new one now.</p>
+        {recovered && (
+          <>
+            <Alert kind="success" role="status">This device is unlocked and syncing.</Alert>
+            <p className="ei-lead">If you've forgotten your sync passphrase, set a new one now.</p>
+          </>
+        )}
         <form id={formId} className="ei-form" onSubmit={onChangePass} autoComplete="off">
-          <PassphraseFields p={newPass} label="New sync passphrase" />
+          <PassphraseFields p={newPass} label="New sync passphrase" hint={PASSPHRASE_HINT} />
         </form>
         {busyNote}
         <ErrorAlert error={error} />
@@ -500,11 +374,11 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     );
     footer = (
       <>
-        <button type="button" className="btn" onClick={close} disabled={!!busy}>
-          Not now
+        <button type="button" className="btn" onClick={recovered ? close : back} disabled={!!busy}>
+          {recovered ? 'Not now' : 'Cancel'}
         </button>
         <button type="submit" form={formId} className="btn btn-primary" disabled={!newPass.valid || !!busy}>
-          Set new passphrase
+          {recovered ? 'Set new passphrase' : 'Change passphrase'}
         </button>
       </>
     );
@@ -512,12 +386,12 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     title = 'Start over with new keys';
     body = (
       <div className="ei-panel">
-        <div className="alert alert-warning" role="status">
+        <Alert kind="warning" role="status">
           This deletes the encrypted copy in the cloud and uploads this device's data with new keys. Anything that exists
           only on another device, or only in the cloud, is lost. Other devices will need the new passphrase.
-        </div>
+        </Alert>
         <form id={formId} className="ei-form" onSubmit={onReset} autoComplete="off">
-          <PassphraseFields p={newPass} label="New sync passphrase" />
+          <PassphraseFields p={newPass} label="New sync passphrase" hint={PASSPHRASE_HINT} />
           <div className="field">
             <label htmlFor={`${id}-reset`}>Type RESET to confirm</label>
             <input
@@ -537,7 +411,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     );
     footer = (
       <>
-        <button type="button" className="btn" onClick={() => !busy && go({ kind: 'main' })} disabled={!!busy}>
+        <button type="button" className="btn" onClick={back} disabled={!!busy}>
           Cancel
         </button>
         <button
@@ -554,9 +428,9 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     body = (
       <div className="ei-panel">
         {status?.state === 'error' ? (
-          <div className="alert alert-error" role="alert">
+          <Alert kind="error" role="alert">
             {status.message}
-          </div>
+          </Alert>
         ) : (
           <p className="ei-lead">Loading this account's encryption settings… This needs an internet connection the first time.</p>
         )}
@@ -567,18 +441,17 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     body = (
       <div className="ei-panel">
         {inline && (
-          <div className="alert alert-warning" role="status">
+          <Alert kind="warning" role="status">
             This account used end-to-end encryption, but its encryption settings are missing from the cloud. Set up
             encryption again to open your data on this device.
-          </div>
+          </Alert>
         )}
         <p className="ei-lead">
           Dosely encrypts your medications and dose history on this device before syncing them, so only you can read
-          them. Not Google, and not the app's developer. Choose a sync passphrase: you'll enter it once on each new
-          device.
+          them. You'll enter your sync passphrase once on each new device.
         </p>
         <form id={formId} className="ei-form" onSubmit={onSetup} autoComplete="off">
-          <PassphraseFields p={newPass} />
+          <PassphraseFields p={newPass} label="Choose a sync passphrase" hint={PASSPHRASE_HINT} />
         </form>
         <p className="field-hint">
           Until you do this, your data stays on this device only. If you lose both the passphrase and the recovery key
@@ -601,19 +474,18 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     body = (
       <div className="ei-panel">
         {status?.warning && (
-          <div className="alert alert-warning" role="status">
+          <Alert kind="warning" role="status">
             {status.warning}
-          </div>
+          </Alert>
         )}
         <p className="ei-lead">
-          Your data is end-to-end encrypted. Enter your sync passphrase to unlock it on this device. It stays unlocked
-          until you sign out or forget the key here. Until then, your medications and dose history stay locked on this
-          device, and changes made here before it was locked upload once it's unlocked.
+          Your data is end-to-end encrypted, so it stays locked on this device until you enter your sync passphrase.
+          After that it stays unlocked until you sign out or forget the key here.
         </p>
-        <form id={formId} className="ei-form" onSubmit={onUnlock} autoComplete="off">
+        <form id={formId} className="ei-form enc-unlock" onSubmit={onUnlock} autoComplete="off">
           <div className="field">
             <label htmlFor={`${id}-secret`}>{useRecovery ? 'Recovery key' : 'Sync passphrase'}</label>
-            <div className="ei-input-row">
+            <div className={useRecovery ? undefined : 'ei-input-row'}>
               <input
                 id={`${id}-secret`}
                 className="input"
@@ -634,11 +506,16 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
               )}
             </div>
           </div>
+          {busyNote}
+          <ErrorAlert error={error} />
+          <button type="submit" className="btn btn-primary btn-wide" disabled={!secret || !!busy}>
+            Unlock
+          </button>
         </form>
-        <div className="enc-actions">
+        <div className="enc-links">
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="btn btn-text"
             disabled={!!busy}
             onClick={() => {
               setUseRecovery((r) => !r);
@@ -648,106 +525,96 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
           >
             {useRecovery ? 'Use my passphrase instead' : 'Forgot it? Use your recovery key'}
           </button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={!!busy} onClick={() => !busy && go({ kind: 'reset' })}>
+          <button type="button" className="btn btn-text" disabled={!!busy} onClick={() => !busy && go({ kind: 'reset' })}>
             Lost both? Start over
           </button>
         </div>
-        {busyNote}
-        <ErrorAlert error={error} />
       </div>
     );
-    footer = (
-      <>
-        {notNow}
-        <button type="submit" form={formId} className="btn btn-primary" disabled={!secret || !!busy}>
-          Unlock
-        </button>
-      </>
-    );
+    footer = notNow;
   } else {
-    // unlocked
     body = (
       <div className="ei-panel">
-        <div className="alert alert-success" role="status">
-          🔒 End-to-end encryption is on. This device is unlocked, and only ciphertext is stored in the cloud.
+        <div className="enc-notices">
+          <Alert kind="success" icon="lock" role="status">
+            End-to-end encryption is on. This device is unlocked, and only encrypted data is stored in the cloud.
+          </Alert>
+          {status?.warning && <Alert kind="warning" role="status">{status.warning}</Alert>}
+          {notice && <Alert kind="success" role="status">{notice}</Alert>}
         </div>
-        {status?.warning && (
-          <div className="alert alert-warning" role="status">
-            {status.warning}
-          </div>
-        )}
-        {notice && (
-          <div className="alert alert-success" role="status">
-            {notice}
-          </div>
-        )}
-
-        <section className="enc-section">
-          <h3>Recovery key</h3>
-          <p className="field-hint">Unlocks your data if you forget the passphrase.</p>
-          <div className="enc-actions">
-            <button type="button" className="btn btn-sm" onClick={onShowKey} disabled={!!busy}>
-              Show recovery key
-            </button>
-            <button type="button" className="btn btn-sm" onClick={onNewKey} disabled={!!busy}>
-              Create a new one
-            </button>
-          </div>
-        </section>
-
-        <section className="enc-section">
-          <h3>Change sync passphrase</h3>
-          <form id={formId} className="ei-form" onSubmit={onChangePass} autoComplete="off">
-            <PassphraseFields p={newPass} label="New sync passphrase" />
+        <div className="enc-options">
+          <section className="enc-section">
             <div>
-              <button type="submit" className="btn btn-primary btn-sm" disabled={!newPass.valid || !!busy}>
-                Change passphrase
-              </button>
+              <h3>Recovery key</h3>
+              <p className="field-hint">Unlocks your data if you forget the passphrase.</p>
             </div>
-          </form>
-        </section>
-
-        <section className="enc-section">
-          <h3>This device</h3>
-          <p className="field-hint">
-            Forgetting the key locks Dosely on this device: your data here is kept, encrypted, and opens again once you
-            enter your sync passphrase. Signing out also forgets it.
-          </p>
-          {confirmForget ? (
             <div className="enc-actions">
-              <button type="button" className="btn btn-sm" onClick={() => setConfirmForget(false)} disabled={!!busy}>
-                Cancel
+              <button type="button" className="btn" onClick={onShowKey} disabled={!!busy}>
+                Show<span className="visually-hidden"> recovery key</span>
               </button>
-              <button type="button" className="btn btn-danger btn-sm" onClick={onForget} disabled={!!busy}>
-                Yes, forget the key
+              <button type="button" className="btn" onClick={onNewKey} disabled={!!busy}>
+                Create a new one
               </button>
             </div>
-          ) : (
+          </section>
+          <section className="enc-section">
             <div>
-              <button type="button" className="btn btn-sm" onClick={() => setConfirmForget(true)}>
-                Forget key on this device
-              </button>
+              <h3>Sync passphrase</h3>
+              <p className="field-hint">You enter it once on each new device.</p>
             </div>
-          )}
-        </section>
+            <button type="button" className="btn" onClick={() => go({ kind: 'change' })} disabled={!!busy}>
+              Change
+            </button>
+          </section>
+          <section className="enc-section">
+            <div>
+              <h3>This device</h3>
+              <p className="field-hint">
+                Forgetting the key locks Dosely here. Your data stays on this device, encrypted, and opens again once
+                you enter your sync passphrase. Signing out also forgets it.
+              </p>
+            </div>
+            {confirmForget ? (
+              <div className="enc-actions">
+                <button type="button" className="btn" onClick={() => setConfirmForget(false)} disabled={!!busy}>
+                  Cancel
+                </button>
+                <button type="button" className="btn btn-danger" onClick={onForget} disabled={!!busy}>
+                  Yes, forget the key
+                </button>
+              </div>
+            ) : (
+              <button type="button" className="btn" onClick={() => setConfirmForget(true)} disabled={!!busy}>
+                Forget key<span className="visually-hidden"> on this device</span>
+              </button>
+            )}
+          </section>
+        </div>
         {busyNote}
         <ErrorAlert error={error} />
       </div>
     );
   }
 
+  const content = (
+    <>
+      {body}
+      {footer && <div className="pane-foot ei-foot">{footer}</div>}
+    </>
+  );
   if (inline) {
     return (
       <section className="card lock-panel" aria-labelledby={`${id}-title`}>
+        <span className="lock-symbol"><Icon name="lock" size={26} /></span>
         <h2 id={`${id}-title`}>{title}</h2>
-        {body}
-        {footer && <div className="lock-actions">{footer}</div>}
+        {content}
       </section>
     );
   }
+  const nested = view.kind !== 'main' && view.kind !== 'setup-done' && view.kind !== 'recovered';
   return (
-    <Modal title={title} onClose={busy ? () => undefined : close} footer={footer} maxWidth={560}>
-      {body}
-    </Modal>
+    <Pane key={view.kind} title={title} onClose={nested ? back : close} back={nested}>
+      {content}
+    </Pane>
   );
 }

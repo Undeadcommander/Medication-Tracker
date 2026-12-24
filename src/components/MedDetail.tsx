@@ -1,17 +1,24 @@
-import { useMemo, useState } from 'react';
-import { describeSchedule, effectiveTimes, formatTime12, fromDateKey, WEEKDAY_SHORT } from '../../shared/schedule';
+import { useMemo, useRef, useState } from 'react';
+import { describeSchedule, fromDateKey } from '../../shared/schedule';
 import type { DoseLog, DoseStatus, Medication } from '../../shared/types';
-import { adherence, dosesInRange, formatClock, formatDay, formatWhen, nextDoseFor, supplyDaysLeft } from '../lib/doses';
+import { adherence, dosesInRange, formatClock, formatDay, formatDayName, nextDoseFor, supplyDaysLeft, type Dose } from '../lib/doses';
+import { amountText, strengthText } from '../lib/medText';
 import { supplyOnHand } from '../lib/supply';
-import { Modal } from './Modal';
+import { Segmented } from './controls';
+import { Icon } from './Icon';
+import { MedIcon } from './MedIcon';
+import { ConfirmBar, Pane } from './Pane';
+import '../styles/medication.css';
 
 interface Props {
   med: Medication;
   logs: DoseLog[];
   now: Date;
+  /** Where closing leads on a phone, whose screens show one view at a time. */
+  backTo: string;
   onClose: () => void;
   onEdit: () => void;
-  /** Open the "Change schedule" dialog. */
+  /** Open the "Change schedule" view. */
   onChangeSchedule: () => void;
   onDelete: () => void;
   onToggleNotifications: (on: boolean) => void;
@@ -19,26 +26,64 @@ interface Props {
   onUndo: (key: string) => void;
 }
 
-function Section({ title, text, defaultOpen = false }: { title: string; text?: string; defaultOpen?: boolean }) {
-  if (!text) return null;
+const TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'doses', label: 'Doses' },
+  { id: 'about', label: 'About' },
+] as const;
+
+const DAYS = 14;
+/** Doses listed before "Show all". */
+const HISTORY_SHOWN = 10;
+
+let shortDay: Intl.DateTimeFormat | null = null;
+/** "Nov 10", with the year when it isn't this one. */
+function dayText(key: string, now: Date): string {
+  const d = fromDateKey(key);
+  const text = (shortDay ??= new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })).format(d);
+  return d.getFullYear() === now.getFullYear() ? text : `${text}, ${d.getFullYear()}`;
+}
+
+const STATUS_TEXT: Record<Dose['status'], string> = { taken: 'Taken', skipped: 'Skipped', missed: 'Missed', due: 'Due now', upcoming: 'Later', untracked: 'Before you added it' };
+
+
+function Line({ label, children, action }: { label: string; children: React.ReactNode; action?: React.ReactNode }) {
   return (
-    <details className="info-section" open={defaultOpen}>
-      <summary>{title}</summary>
-      <p>{text}</p>
-    </details>
+    <div className="line">
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+      {action}
+    </div>
   );
 }
 
-export function MedDetail({ med, logs, now, onClose, onEdit, onChangeSchedule, onDelete, onToggleNotifications, onLog, onUndo }: Props) {
+export function MedDetail({ med, logs, now, backTo, onClose, onEdit, onChangeSchedule, onDelete, onToggleNotifications, onLog, onUndo }: Props) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  const cancelDelete = () => {
+    setConfirmDelete(false);
+    deleteButton.current?.focus();
+  };
+  const [tab, setTab] = useState<(typeof TABS)[number]['id']>('overview');
+  const [showAll, setShowAll] = useState(false);
   const info = med.drugInfo;
   // These scan schedule occurrences and the log index; only redo them when their inputs change.
   const onHand = useMemo(() => supplyOnHand(med, logs), [med, logs]);
-  const { next, adh, daysLeft, history, upcoming } = useMemo(() => {
+  const { next, adh, daysLeft, history, upcoming, strip } = useMemo(() => {
+    const day = (n: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + n);
     const histFrom = new Date(now);
-    histFrom.setDate(histFrom.getDate() - 14);
-    const upcomingTo = new Date(now);
-    upcomingTo.setDate(upcomingTo.getDate() + 30);
+    histFrom.setDate(histFrom.getDate() - DAYS);
+    // The next three days with doses, each with its times.
+    const upcoming: { day: string; times: string[] }[] = [];
+    for (const d of dosesInRange(med, logs, now, day(60), now)) {
+      if (d.status !== 'upcoming') continue;
+      const name = formatDayName(d.at, now);
+      const last = upcoming[upcoming.length - 1];
+      if (last?.day === name) last.times.push(formatClock(d.at));
+      else if (upcoming.length < 3) upcoming.push({ day: name, times: [formatClock(d.at)] });
+      else break;
+    }
+    const recent = dosesInRange(med, logs, day(1 - DAYS), new Date(day(1).getTime() - 1), now);
     return {
       next: nextDoseFor(med, logs, now),
       adh: adherence(med, logs, 30, now),
@@ -46,223 +91,297 @@ export function MedDetail({ med, logs, now, onClose, onEdit, onChangeSchedule, o
       history: dosesInRange(med, logs, histFrom, now, now)
         .filter((d) => d.status !== 'upcoming')
         .reverse(),
-      upcoming: dosesInRange(med, logs, now, upcomingTo, now)
-        .filter((d) => d.status === 'upcoming')
-        .slice(0, 6),
+      upcoming,
+      strip: Array.from({ length: DAYS }, (_, i) => {
+        const date = day(i + 1 - DAYS);
+        return { date, doses: recent.filter((d) => d.status !== 'untracked' && d.at.toDateString() === date.toDateString()) };
+      }),
     };
   }, [med, logs, now, onHand]);
 
+  // The strip has a box for each dose. The more in a day, the lower they are.
+  const perDay = Math.max(...strip.map((d) => d.doses.length));
+  const boxes = perDay > 6 ? 'is-many' : perDay > 3 ? 'is-few' : perDay > 1 ? 'is-some' : '';
+
   const s = med.schedule;
-  const facts: [string, string | undefined][] = [
-    ['Dose', [med.dosage, med.quantityPerDose ? `${med.quantityPerDose} ${med.form ?? 'unit'}(s) per dose` : med.form].filter(Boolean).join(' · ')],
-    ['Instructions', med.instructions],
-    ['Generic name', info?.genericName && info.genericName.toLowerCase() !== med.name.toLowerCase() ? info.genericName : undefined],
-    ['Brand names', info?.brandNames.length ? info.brandNames.slice(0, 6).join(', ') : undefined],
-    ['Drug class', info?.drugClasses.length ? info.drugClasses.join(', ') : undefined],
-    ['Prescriber', med.prescriber],
-    ['Pharmacy', med.pharmacy],
-    ['Refill date', med.refillDate ? formatDay(fromDateKey(med.refillDate)) : undefined],
-    [
-      'Supply',
-      typeof onHand === 'number'
-        ? `${onHand} remaining${daysLeft !== null ? ` (about ${daysLeft} days)` : ''}`
-        : undefined,
-    ],
-  ];
+  const since =
+    s.startDate > (s.endDate ?? '9999')
+      ? ''
+      : s.endDate
+        ? `${dayText(s.startDate, now)} to ${dayText(s.endDate, now)}`
+        : `${fromDateKey(s.startDate) > now ? 'Starts' : 'Since'} ${dayText(s.startDate, now)}`;
+  const switchesAt = s.past?.length ? new Date(s.past[s.past.length - 1].until) : null;
+  const newFrom = switchesAt && switchesAt > now ? `New schedule from ${formatDay(switchesAt)}` : '';
+  const amount = amountText(med);
+  const refillYear = med.refillDate && !med.refillDate.startsWith(`${now.getFullYear()}-`) ? `, ${med.refillDate.slice(0, 4)}` : '';
+  const strength = strengthText(med);
+  const generic = info?.genericName && info.genericName.toLowerCase() !== med.name.toLowerCase() ? info.genericName : undefined;
+  const boxed = info?.boxedWarning?.replace(/^\s*(boxed )?warning\s*[:.]?\s*/i, '');
+  // Its heading ("FETAL TOXICITY") when it has one, else its first sentence: the line opens all of it.
+  const boxedTitle = boxed?.match(/^[A-Z][A-Z\d\s,/&()-]{4,}(?=\s[A-Z][a-z]|\s[A-Z]\s|[.:]|$)/)?.[0].replace(/\s+WARNING$/, '') ?? boxed?.match(/^.+?[.](?=\s|$)/)?.[0] ?? boxed;
+  const sections = info
+    ? (
+        [
+          ['Uses', info.indications],
+          ['How to take it', info.dosageAndAdministration],
+          ['Warnings', info.warnings],
+          ['Side effects', info.sideEffects],
+          ['Interactions', info.interactions],
+        ] as const
+      ).filter(([, text]) => text)
+    : [];
+  const panel = (id: string) => ({ id: `med-panel-${id}`, role: 'tabpanel', tabIndex: 0, 'aria-labelledby': `med-panel-${id}-tab` });
 
   return (
-    <Modal
+    <Pane
       title={med.name}
       onClose={onClose}
-      maxWidth={720}
-      footer={
-        confirmDelete ? (
-          <>
-            <span className="muted" style={{ marginRight: 'auto' }}>
-              Delete {med.name} and its history?
-            </span>
-            <button type="button" className="btn" onClick={() => setConfirmDelete(false)}>
-              Cancel
+      header={(titleId) => (
+        <>
+          <div className="detail-bar">
+            <button type="button" className="btn btn-text" onClick={onClose}>
+              <Icon name="back" />
+              <span className="is-wide-only">Medications</span>
+              <span className="is-narrow-only">{backTo}</span>
             </button>
-            <button type="button" className="btn btn-danger" onClick={onDelete}>
-              Delete
+            <button
+              ref={deleteButton}
+              type="button"
+              className="btn btn-icon btn-ghost"
+              aria-label="Delete medication"
+              title="Delete medication"
+              aria-expanded={confirmDelete}
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Icon name="trash" size={22} />
             </button>
-          </>
-        ) : (
-          <>
-            <button type="button" className="btn btn-danger" style={{ marginRight: 'auto' }} onClick={() => setConfirmDelete(true)}>
-              Delete
-            </button>
-            <button type="button" className="btn btn-primary" onClick={onEdit}>
+            <button type="button" className="btn btn-ghost detail-edit" onClick={onEdit}>
+              <Icon name="edit" size={18} />
               Edit
             </button>
-          </>
-        )
-      }
+          </div>
+          {confirmDelete && (
+            <ConfirmBar question={`Delete ${med.name} and its history?`} stay="Cancel" go="Delete" onStay={cancelDelete} onGo={onDelete} />
+          )}
+          <div className="detail-hero">
+            <span className="detail-icon">
+              <MedIcon form={med.form} color={med.color} name={med.name} size={66} />
+            </span>
+            <div>
+              <h2 id={titleId} tabIndex={-1}>
+                {med.name}
+              </h2>
+              {strength && <p>{strength}</p>}
+              {info?.purpose && <p className="clamp">{info.purpose}</p>}
+            </div>
+          </div>
+        </>
+      )}
     >
-      <div className="detail" style={{ '--accent': med.color } as React.CSSProperties}>
-        <div className="detail-hero">
-          <span className="detail-swatch" aria-hidden />
+      <dl className="detail-facts">
+        <div>
+          <dt>
+            {next?.status === 'due' ? 'Due now' : next ? `Next dose, ${formatDayName(next.at, now).replace(/^To/, 'to')}` : 'Nothing scheduled'}
+          </dt>
+          <dd>{next ? formatClock(next.at) : 'No doses'}</dd>
+        </div>
+        {adh.pct !== null && (
+          <div title="Over the last 30 days">
+            <dt>
+              {adh.taken} of {adh.total} doses taken
+            </dt>
+            <dd>{adh.pct}%</dd>
+          </div>
+        )}
+        {typeof onHand === 'number' && (
           <div>
-            <div className="detail-dose">{[med.dosage, med.form].filter(Boolean).join(' · ') || 'No dose set'}</div>
-            {info?.purpose && <p className="detail-purpose">{info.purpose}</p>}
-          </div>
-        </div>
-
-        {info?.boxedWarning && (
-          <div className="alert alert-error detail-boxed" role="note">
-            <strong>Boxed warning.</strong> {info.boxedWarning}
+            <dt>{daysLeft === null ? 'On hand' : `About ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'}`}</dt>
+            <dd>{onHand} left</dd>
           </div>
         )}
+      </dl>
 
-        <div className="detail-stats">
-          <div className="stat">
-            <span className="stat-label">Next dose</span>
-            <span className="stat-value">{next ? formatWhen(next.at, now) : '—'}</span>
-          </div>
-          <div className="stat">
-            <span className="stat-label">30-day adherence</span>
-            <span className="stat-value">{adh.pct === null ? '—' : `${adh.pct}%`}</span>
-            {adh.total > 0 && (
-              <span className="stat-sub muted">
-                {adh.taken} of {adh.total} doses
-              </span>
-            )}
-          </div>
-          <div className="stat">
-            <span className="stat-label">Supply</span>
-            <span className="stat-value">{typeof onHand === 'number' ? onHand : '—'}</span>
-            {daysLeft !== null && <span className="stat-sub muted">~{daysLeft} days</span>}
-          </div>
-        </div>
+      <Segmented label={`About ${med.name}`} items={TABS} value={tab} onChange={setTab} panels="med-panel" />
 
-        <div className="detail-h-row">
-          <h3 className="detail-h">Schedule</h3>
-          <button type="button" className="btn btn-sm" onClick={onChangeSchedule}>
-            Change schedule
-          </button>
-        </div>
-        <div className="detail-schedule">
-          <p>{describeSchedule(s)}</p>
-          <div className="detail-times">
-            {effectiveTimes(s).map((t) => (
-              <span key={t} className="chip">
-                {formatTime12(t)}
-              </span>
-            ))}
-            {s.preset === 'custom' && s.unit === 'week' && (
-              <span className="muted">
-                on {(s.weekdays ?? []).slice().sort().map((d) => WEEKDAY_SHORT[d]).join(', ')}
-              </span>
-            )}
-          </div>
-          <p className="muted">
-            Starting {formatDay(fromDateKey(s.startDate))}
-            {s.past?.length
-              ? (() => {
-                  const until = new Date(s.past[s.past.length - 1].until);
-                  return until > now ? ` · new schedule from ${formatDay(until)}` : ` · changed ${formatDay(until)}`;
-                })()
-              : ''}
-            {s.endDate ? ` · ending ${formatDay(fromDateKey(s.endDate))}` : ''}
-          </p>
-          <label className="switch-row">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={med.notificationsEnabled}
-              onChange={(e) => onToggleNotifications(e.target.checked)}
-            />
-            <span>Reminder notifications for this medication</span>
-          </label>
-        </div>
-
-        {upcoming.length > 0 && (
-          <>
-            <h3 className="detail-h">Upcoming</h3>
-            <ul className="dose-list">
-              {upcoming.map((d) => (
-                <li key={d.key}>
-                  <span>
-                    {formatDay(d.at)} · {formatClock(d.at)}
+      {tab === 'overview' && (
+        <div {...panel('overview')}>
+          <h3 className="detail-h">Last {DAYS} days</h3>
+          <ul className={`days ${boxes}`}>
+            {strip.map(({ date, doses }, i) => {
+              const label = `${formatDay(date)}: ${doses.map((d) => `${formatClock(d.at)} ${STATUS_TEXT[d.status].toLowerCase()}`).join(', ') || 'no doses'}`;
+              return (
+                <li key={i} className={`day${doses.some((d) => d.status === 'missed') ? ' has-missed' : ''}`} title={label}>
+                  {doses.map((d) => (
+                    <span key={d.key} className={`day-box is-${d.status}`}>
+                      {d.status === 'taken' && <Icon name="check" size={16} weight={3} />}
+                      {d.status === 'missed' && <Icon name="x" size={16} weight={3} />}
+                    </span>
+                  ))}
+                  <span aria-hidden className={i === DAYS - 1 ? 'is-today' : undefined}>
+                    {date.getDate()}
                   </span>
+                  <span className="visually-hidden">{label}</span>
                 </li>
-              ))}
-            </ul>
-          </>
-        )}
-
-        <h3 className="detail-h">Last 14 days</h3>
-        {history.length ? (
-          <ul className="dose-list">
-            {history.map((d) => (
-              <li key={d.key}>
-                <span>
-                  {formatDay(d.at)} · {formatClock(d.at)}
-                </span>
-                <span className={`today-status status-pill-${d.status}`}>{d.status === 'due' ? 'Due now' : d.status}</span>
-                {d.status === 'taken' || d.status === 'skipped' ? (
-                  <button type="button" className="btn btn-sm btn-ghost" onClick={() => onUndo(d.key)}>
-                    Undo
-                  </button>
-                ) : (
-                  <button type="button" className="btn btn-sm" onClick={() => onLog(d.key, 'taken')}>
-                    Mark taken
-                  </button>
-                )}
-              </li>
-            ))}
+              );
+            })}
           </ul>
-        ) : (
-          <p className="muted">No doses recorded yet.</p>
-        )}
-
-        <h3 className="detail-h">Details</h3>
-        <dl className="facts">
-          {facts
-            .filter(([, v]) => v)
-            .map(([k, v]) => (
-              <div key={k}>
-                <dt>{k}</dt>
-                <dd>{v}</dd>
-              </div>
-            ))}
-        </dl>
-        {med.notes && (
-          <div className="detail-notes">
-            <strong>Notes</strong>
-            <p>{med.notes}</p>
-          </div>
-        )}
-
-        {info && (
-          <>
-            <h3 className="detail-h">About this medication</h3>
-            <Section title="Uses" text={info.indications} defaultOpen />
-            <Section title="How to take it" text={info.dosageAndAdministration} />
-            <Section title="Warnings" text={info.warnings} />
-            <Section title="Side effects" text={info.sideEffects} />
-            <Section title="Interactions" text={info.interactions} />
-            {info.sources.length > 0 && (
-              <p className="detail-sources muted">
-                Learn more:{' '}
-                {info.sources.map((src, i) => (
-                  <span key={src.url}>
-                    {i > 0 && ' · '}
-                    <a href={src.url} target="_blank" rel="noopener noreferrer">
-                      {src.label}
-                    </a>
-                  </span>
-                ))}
-              </p>
+          <dl className="lines">
+            <Line
+              label="Schedule"
+              action={
+                <button type="button" className="btn btn-sm" aria-label="Change schedule" onClick={onChangeSchedule}>
+                  Change
+                </button>
+              }
+            >
+              {describeSchedule(s)}
+              {[newFrom, since].filter(Boolean).map((t) => (
+                <span key={t} className="line-sub">
+                  {t}
+                </span>
+              ))}
+            </Line>
+            <Line
+              label="Reminders"
+              action={
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="switch"
+                  aria-label={`Reminders for ${med.name}`}
+                  checked={med.notificationsEnabled}
+                  onChange={(e) => onToggleNotifications(e.target.checked)}
+                />
+              }
+            >
+              {med.notificationsEnabled ? 'Notify me at each dose' : 'Off'}
+            </Line>
+            {amount && <Line label="Each dose">{amount}</Line>}
+            {med.instructions && <Line label="Instructions">{med.instructions}</Line>}
+            {med.refillDate && <Line label="Refill date">{`${formatDay(fromDateKey(med.refillDate))}${refillYear}`}</Line>}
+            {med.prescriber && <Line label="Prescriber">{med.prescriber}</Line>}
+            {med.pharmacy && <Line label="Pharmacy">{med.pharmacy}</Line>}
+            {med.notes && (
+              <Line label="Notes">
+                <span className="line-notes">{med.notes}</span>
+              </Line>
             )}
-            <p className="detail-disclaimer muted">
-              Drug information comes from public NLM RxNorm and FDA label data. It's a reference, not medical advice, so
-              follow your prescriber's and pharmacist's directions.
+          </dl>
+          {boxed && (
+            <button
+              type="button"
+              className="line detail-warning"
+              onClick={() => {
+                setTab('about');
+                document.getElementById('med-panel-about-tab')?.focus();
+              }}
+            >
+              <Icon name="warn" />
+              <span>Boxed warning: {boxedTitle}</span>
+              <Icon name="next" size={18} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {tab === 'doses' && (
+        <div {...panel('doses')}>
+          {upcoming.length > 0 && (
+            <>
+              <h3 className="detail-h">Coming up</h3>
+              <ul className="log">
+                {upcoming.map((u) => (
+                  <li key={u.day}>
+                    <span className="log-day">{u.day}</span>
+                    <span className="muted">{u.times.join(', ')}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          <h3 className="detail-h">Last {DAYS} days</h3>
+          {history.length ? (
+            <>
+              <ul className="log">
+                {(showAll ? history : history.slice(0, HISTORY_SHOWN)).map((d) => {
+                  const done = d.status === 'taken' || d.status === 'skipped';
+                  const when = `${formatDay(d.at)}, ${formatClock(d.at)}`;
+                  return (
+                    <li key={d.key}>
+                      <span className="log-when">{when}</span>
+                      <span className={`log-status is-${d.status}`}>{STATUS_TEXT[d.status]}</span>
+                      <button
+                        type="button"
+                        className="btn btn-text btn-sm"
+                        aria-label={`${done ? 'Undo' : 'Mark taken'}, ${when}`}
+                        onClick={() => (done ? onUndo(d.key) : onLog(d.key, 'taken'))}
+                      >
+                        {done ? 'Undo' : 'Mark taken'}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              {!showAll && history.length > HISTORY_SHOWN && (
+                <button type="button" className="btn btn-sm log-all" onClick={() => setShowAll(true)}>
+                  Show all {history.length}
+                </button>
+              )}
+            </>
+          ) : (
+            <p className="muted detail-none">No doses recorded yet.</p>
+          )}
+        </div>
+      )}
+
+      {tab === 'about' && (
+        <div {...panel('about')}>
+          {boxed && (
+            <p className="boxed" role="note">
+              <strong>Boxed warning.</strong> {boxed}
             </p>
-          </>
-        )}
-      </div>
-    </Modal>
+          )}
+          {info ? (
+            <>
+              {sections.map(([title, text], i) => (
+                <details key={title} className="about" open={i === 0}>
+                  <summary>
+                    {title}
+                    <Icon name="down" size={18} />
+                  </summary>
+                  <p>{text}</p>
+                </details>
+              ))}
+              <dl className="lines">
+                {generic && <Line label="Generic name">{generic}</Line>}
+                {info.drugClasses.length > 0 && <Line label="Drug class">{info.drugClasses.join(', ')}</Line>}
+                {info.brandNames.length > 0 && <Line label="Brand names">{info.brandNames.slice(0, 6).join(', ')}</Line>}
+              </dl>
+              {info.sources.length > 0 && (
+                <p className="about-links">
+                  Learn more:{' '}
+                  {info.sources.map((src, i) => (
+                    <span key={src.url}>
+                      {i > 0 && ', '}
+                      <a href={src.url} target="_blank" rel="noopener noreferrer">
+                        {src.label}
+                      </a>
+                    </span>
+                  ))}
+                </p>
+              )}
+              <p className="about-note">
+                From public NLM RxNorm and FDA label data. It's a reference, not medical advice, so follow your
+                prescriber's and pharmacist's directions.
+              </p>
+            </>
+          ) : (
+            <p className="muted detail-none">
+              Dosely has no drug information for {med.name}: it looks it up by name when you add or edit a medication.
+            </p>
+          )}
+        </div>
+      )}
+    </Pane>
   );
 }

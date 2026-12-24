@@ -7,6 +7,7 @@ import { preloadLaunchData } from './lib/store';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/app.css';
+import './styles/account.css';
 
 // If a long-lived tab tries to load a lazy chunk after multiple deploys purged its old hash,
 // reload to pick up the current deployment (throttled to at most once per 10 s, skipped offline or
@@ -71,6 +72,9 @@ if (canPreload) {
   }
   mount();
 }
+
+// (Loaded after the app, which doesn't need it to start.)
+void import('./lib/scrollbar').then((m) => m.startScrollbar()).catch(() => {});
 
 // One-time cleanup of the retired startup-diagnostics keys (removed Dec 2026). Runs after launch so
 // it never delays first paint; safe to delete this block once installs have opened a newer version.

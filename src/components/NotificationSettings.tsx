@@ -8,7 +8,8 @@ import {
   sendTestNotification,
   type PushState,
 } from '../lib/push';
-import { Modal } from './Modal';
+import { Alert, Icon } from './Icon';
+import { Pane } from './Pane';
 
 interface Props {
   enabledMedCount: number;
@@ -23,7 +24,7 @@ const STATE_TEXT: Record<PushState, string> = {
   denied: 'Notifications are blocked for this site. Allow them in your browser or system settings, then reload.',
   default: 'Notifications are off on this device.',
   granted: "Notifications are allowed, but the reminder server isn't reachable. Reminders only arrive while Dosely is open.",
-  subscribed: 'Push notifications are on. Reminders arrive even when Dosely is closed.',
+  subscribed: 'Notifications are on. Reminders arrive even when Dosely is closed.',
 };
 
 export function NotificationSettings({ enabledMedCount, lastSync, onStateChange, onClose }: Props) {
@@ -72,10 +73,10 @@ export function NotificationSettings({ enabledMedCount, lastSync, onStateChange,
   const on = state === 'subscribed' || state === 'granted';
 
   return (
-    <Modal title="Notifications" onClose={onClose}>
+    <Pane title="Notifications" onClose={onClose}>
       <div className="notif">
-        <div className={`notif-status ${on ? 'on' : ''}`}>
-          <span className="notif-dot" aria-hidden />
+        <div className={`notif-status ${on ? 'on' : ''}`} role="status">
+          <span className="notif-symbol"><Icon name={on ? 'bell' : 'belloff'} size={24} /></span>
           <span>
             {!state
               ? 'Checking…'
@@ -91,7 +92,7 @@ export function NotificationSettings({ enabledMedCount, lastSync, onStateChange,
               Open this page in <strong>Safari</strong>.
             </li>
             <li>
-              Tap the <strong>Share</strong> button (square with an arrow).
+              Tap the <strong>Share</strong> button <Icon name="share" size={18} />.
             </li>
             <li>
               Choose <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.
@@ -103,7 +104,7 @@ export function NotificationSettings({ enabledMedCount, lastSync, onStateChange,
 
         <div className="notif-actions">
           {(state === 'default' || (state === 'granted' && PUSH_SERVER_CONFIGURED)) && (
-            <button type="button" className="btn btn-primary" onClick={enable} disabled={busy}>
+            <button type="button" className="btn btn-primary btn-lg" onClick={enable} disabled={busy}>
               {state === 'granted' ? 'Retry push setup' : 'Turn on notifications'}
             </button>
           )}
@@ -119,26 +120,19 @@ export function NotificationSettings({ enabledMedCount, lastSync, onStateChange,
           )}
         </div>
 
-        {message && (
-          <div className={`alert alert-${message.kind}`} role="status">
-            {message.text}
-          </div>
-        )}
+        {message && <Alert kind={message.kind} role="status">{message.text}</Alert>}
 
-        <p className="muted notif-summary">
-          Reminders never show medication names: they say "Time for your medication" (or how many are due).
-        </p>
-
-        <p className="muted notif-summary">
+        <p className="field-hint">Reminders never show medication names.</p>
+        <p className="field-hint">
           {enabledMedCount} medication{enabledMedCount === 1 ? '' : 's'} with reminders on.
           {lastSync && lastSync.mode !== 'off' && ` ${lastSync.count} upcoming reminders scheduled (${lastSync.mode === 'push' ? 'push' : 'while open'}).`}
         </p>
         {!platform.isIOS && (
-          <p className="muted notif-summary">
-            Desktop tip: your operating system's Focus or Do Not Disturb mode can hide notifications.
+          <p className="field-hint">
+            If reminders don't appear, check your device's Focus or Do Not Disturb mode.
           </p>
         )}
       </div>
-    </Modal>
+    </Pane>
   );
 }

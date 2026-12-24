@@ -5,24 +5,46 @@
   --surface: #ffffff;
   --surface-2: #eef2f1;
   --border: #d9e1df;
+  /* Edges of things you can press or fill in. */
+  --edge: #c6d2cf;
+  --dot: #8fa39d;
   --text: #13201d;
-  --text-muted: #5b6b67;
+  --text-muted: #566661;
   --primary: #0f766e;
   --primary-hover: #0b5f58;
   --primary-contrast: #ffffff;
   --primary-soft: #d5efec;
+  --primary-soft-text: #0b4f49;
+  --primary-soft-line: #b4dad5;
+  --primary-wash: #f0f9f7;
+  /* The solid "Due now" block and its buttons. */
+  --block: #0f766e;
+  --block-muted: #d5efec;
+  --block-line: #3a918a;
+  --block-btn: #ffffff;
+  --block-btn-text: #0b5f58;
   --danger: #b42318;
+  --danger-solid: #b42318;
+  --danger-solid-text: #ffffff;
   --danger-soft: #fde8e6;
-  --warning: #9a6700;
-  --warning-soft: #fff4d6;
+  --danger-soft-text: #8f1b12;
+  --warning: #7a5200;
+  --warning-mark: #b7791f;
+  --warning-soft: #fff0c7;
+  --warning-soft-text: #694600;
   --success: #1a7f37;
   --success-soft: #dcf5e3;
-  --focus: #2563eb;
+  --success-soft-text: #14572a;
+  --tab-on: #ffffff;
+  --knob: #ffffff;
   --shadow: 0 1px 2px rgb(16 24 22 / 0.06), 0 4px 16px rgb(16 24 22 / 0.06);
-  --shadow-lg: 0 12px 40px rgb(16 24 22 / 0.18);
+  --shadow-lg: 0 18px 48px rgb(6 28 24 / 0.22);
+  --scrim: rgb(6 20 17 / 0.45);
   --radius: 14px;
-  --radius-sm: 8px;
+  --radius-sm: 10px;
+  --ease: cubic-bezier(0.2, 0.8, 0.3, 1);
   --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -32,20 +54,38 @@
     --surface: #16201d;
     --surface-2: #1d2a26;
     --border: #2b3b36;
+    --edge: #3a4d47;
+    --dot: #6d817b;
     --text: #e6eeec;
-    --text-muted: #97a8a3;
+    --text-muted: #9daea9;
     --primary: #2dd4bf;
     --primary-hover: #5eead4;
     --primary-contrast: #062421;
     --primary-soft: #123a35;
-    --danger: #f97066;
+    --primary-soft-text: #bdefe7;
+    --primary-soft-line: #24564f;
+    --primary-wash: #18302b;
+    --block: #115e57;
+    --block-muted: #c2ebe5;
+    --block-line: #2f7a73;
+    --block-btn: #e3f8f4;
+    --block-btn-text: #073b36;
+    --danger: #ff8e85;
+    --danger-solid: #f97066;
+    --danger-solid-text: #2b0906;
     --danger-soft: #3a1714;
+    --danger-soft-text: #ffc0b9;
     --warning: #f5c451;
+    --warning-mark: #f5c451;
     --warning-soft: #3a2e10;
+    --warning-soft-text: #f5c451;
     --success: #4ade80;
     --success-soft: #10301b;
-    --focus: #93c5fd;
+    --success-soft-text: #a6edbd;
+    --tab-on: #31443e;
+    --knob: #0b1311;
     --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
-    --shadow-lg: 0 12px 40px rgb(0 0 0 / 0.5);
+    --shadow-lg: 0 18px 48px rgb(0 0 0 / 0.6);
+    --scrim: rgb(6 20 17 / 0.66);
   }
 }

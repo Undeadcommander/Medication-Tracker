@@ -1,7 +1,10 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { splitIntoWindows } from '../../shared/reminderText';
 import type { DoseLog, DoseStatus, Medication } from '../../shared/types';
-import { dosesForDay, formatClock, type Dose } from '../lib/doses';
+import { dosesForDay, lateDoses, formatAgo, formatClock, formatWhen, nextDoseFor, type Dose } from '../lib/doses';
+import { amountText } from '../lib/medText';
+import { Icon } from './Icon';
+import { MedIcon } from './MedIcon';
 
 interface Props {
   meds: Medication[];
@@ -12,16 +15,18 @@ interface Props {
   onOpenMed: (id: string) => void;
 }
 
-const STATUS_LABEL: Record<string, string> = {
-  taken: 'Taken',
-  skipped: 'Skipped',
-  missed: 'Missed',
-  due: 'Due now',
-  upcoming: 'Upcoming',
-};
-
-/** How long a just-finished group stays open, so the tick is seen before it folds away. */
+/** Take and Undo share a spot, so a second tap this soon is a double tap, not a change of mind. */
+const DOUBLE_TAP_MS = 400;
+/** How long a just-finished group stays open, so the change is seen before it folds away. */
 const FOLD_DELAY_MS = 700;
+/** The fold itself (`.fold` in app.css), and long enough after for a tap already on its way. */
+const FOLD_MS = 500;
+
+/** A group of doses that share a reminder, by its state. `due` and `missed` have something left to do. */
+type GroupState = 'due' | 'missed' | 'later' | 'taken' | 'skipped';
+
+const idOf = (d: Dose) => `${d.med.id}|${d.key}`;
+const isDone = (d: Dose) => d.status === 'taken' || d.status === 'skipped';
 
 interface RowProps {
   med: Medication;
@@ -37,203 +42,313 @@ interface RowProps {
 }
 
 const TodayRow = memo(function TodayRow({ med, doseKey, atMs, status, onLog, onUndo, onOpenMed, clockInLine }: RowProps) {
+  const done = status === 'taken' || status === 'skipped';
+  const line = [med.dosage, amountText(med), clockInLine ? formatClock(new Date(atMs)) : ''].filter(Boolean).join(', ');
   return (
-    <li className={`today-item status-${status}`}>
-      <span className="today-swatch" style={{ background: med.color }} aria-hidden />
-      <button type="button" className="today-med" onClick={() => onOpenMed(med.id)}>
-        <span className="today-name">{med.name}</span>
-        <span className="muted today-dose">
-          {[med.dosage, med.quantityPerDose ? `×${med.quantityPerDose}` : '', clockInLine ? `· ${formatClock(new Date(atMs))}` : '']
-            .filter(Boolean)
-            .join(' ')}
+    <li className={`dose${done ? ' is-done' : ''}`} data-dose={`${med.id}|${doseKey}`}>
+      <span className="dose-icon">
+        <MedIcon form={med.form} color={med.color} name={med.name} />
+      </span>
+      <button type="button" className="dose-med" onClick={() => onOpenMed(med.id)}>
+        <span className="dose-name">{med.name}</span>
+        <span className="dose-line">
+          {line}
+          {med.instructions && <span className="dose-note">{line ? `. ${med.instructions}` : med.instructions}</span>}
         </span>
       </button>
-      {status === 'taken' ? (
-        <span className="today-check" role="img" aria-label="Taken">
-          ✓
-        </span>
-      ) : (
-        <span className={`today-status status-pill-${status}`}>{STATUS_LABEL[status]}</span>
-      )}
-      <span className="today-actions">
-        {status === 'taken' || status === 'skipped' ? (
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => onUndo(med.id, doseKey)}>
+      {done ? (
+        <span className="dose-actions">
+          <span className="dose-status">{status === 'taken' ? 'Taken' : 'Skipped'}</span>
+          <button type="button" className="dose-undo" aria-label={`Undo ${med.name}`} onClick={() => onUndo(med.id, doseKey)}>
             Undo
           </button>
-        ) : (
-          <>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => onLog(med.id, doseKey, 'taken')}>
-              Take
-            </button>
-            <button type="button" className="btn btn-sm btn-ghost" onClick={() => onLog(med.id, doseKey, 'skipped')}>
-              Skip
-            </button>
-          </>
-        )}
-      </span>
+        </span>
+      ) : (
+        <span className="dose-actions">
+          <button type="button" className="dose-skip" aria-label={`Skip ${med.name}`} onClick={() => onLog(med.id, doseKey, 'skipped')}>
+            Skip
+          </button>
+          <button type="button" className="dose-take" aria-label={`Take ${med.name}`} onClick={() => onLog(med.id, doseKey, 'taken')}>
+            Take
+          </button>
+        </span>
+      )}
     </li>
   );
 });
 
-type WindowState = 'done' | 'skipped' | 'due' | 'missed' | 'upcoming';
-
-/**
- * One notification window's overall state, for its colour. Green ('done') only when every dose
- * was taken; a finished group with any skip is 'skipped' (amber), so a skip never reads as success.
- */
-function windowState(group: Dose[]): WindowState {
-  if (group.every((d) => d.status === 'taken' || d.status === 'skipped')) {
-    return group.some((d) => d.status === 'skipped') ? 'skipped' : 'done';
-  }
+function groupState(group: Dose[]): GroupState {
+  // (A group with any skip never reads as all taken.)
+  if (group.every(isDone)) return group.some((d) => d.status === 'skipped') ? 'skipped' : 'taken';
   if (group.some((d) => d.status === 'due')) return 'due';
-  if (group.some((d) => d.status === 'missed')) return 'missed';
-  return 'upcoming';
+  return group.some((d) => d.status === 'missed') ? 'missed' : 'later';
 }
 
-function groupKey(group: Dose[]): string {
-  return `${group[0].med.id}|${group[0].key}`;
-}
-
-/** What a finished group says beside its time: "All taken", or how it split. */
+/** What a finished group says beside its time: "All taken", "1 taken, 1 skipped"… */
 function doneSummary(group: Dose[]): string {
   const skipped = group.filter((d) => d.status === 'skipped').length;
   const taken = group.length - skipped;
-  if (!skipped) return group.length > 1 ? '✓ All taken' : '✓ Taken';
-  if (!taken) return 'Skipped';
-  return `✓ ${taken} taken · ${skipped} skipped`;
+  if (!skipped) return taken > 1 ? 'All taken' : 'Taken';
+  return taken ? `${taken} taken, ${skipped} skipped` : skipped > 1 ? 'All skipped' : 'Skipped';
+}
+
+/** A dose's time, saying so when it's from before midnight (see lateDoses). */
+function clockOf(at: Date, now: Date): string {
+  return at.toDateString() === now.toDateString() ? formatClock(at) : `Yesterday, ${formatClock(at)}`;
+}
+
+/** The times under "Due now": "1:00 PM, 10 minutes ago", or each time when they differ. */
+function dueTimes(open: Dose[], now: Date): string {
+  const first = clockOf(open[0].at, now);
+  const last = clockOf(open[open.length - 1].at, now);
+  if (first === last) return `${first}, ${formatAgo(open[0].at, now)}`;
+  return new Set(open.map((d) => d.at.getTime())).size === 2 ? `${first} and ${last}` : `${first} to ${last}`;
+}
+
+/** The next dose: today's first, else the soonest of any medication. */
+function nextUp({ meds, logs, now }: Pick<Props, 'meds' | 'logs' | 'now'>, today: Dose[]): { text: string; name: string } | null {
+  const later = today.find((d) => d.status === 'upcoming');
+  if (later) return { text: `at ${formatClock(later.at)}`, name: later.med.name };
+  let next: Dose | null = null;
+  for (const m of meds) {
+    const d = nextDoseFor(m, logs, now);
+    // (Just after midnight tomorrow can already count as due, though it isn't in today's list.)
+    if (d && (d.status === 'upcoming' || d.at.toDateString() !== now.toDateString()) && d.at > now && (!next || d.at < next.at)) next = d;
+  }
+  return next && { text: formatWhen(next.at, now), name: next.med.name };
 }
 
 export const TodayPanel = memo(function TodayPanel({ meds, logs, now, onLog, onUndo, onOpenMed }: Props) {
   const idPrefix = useId();
-  const doses = useMemo(() => dosesForDay(meds, logs, now, now), [meds, logs, now]);
-  const done = useMemo(() => doses.filter((d) => d.status === 'taken').length, [doses]);
-  // Doses that would share a reminder notification are grouped together.
-  const windows = useMemo(() => splitIntoWindows(doses, (d) => d.at.getTime()), [doses]);
-
-  // A fully done group folds to one line, unless the user has opened it. One the user has just
-  // acted in is held open briefly, then folds with an animation once its last dose is logged.
-  const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
-  const [held, setHeld] = useState<ReadonlySet<string>>(() => new Set());
-  const holdTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  useEffect(() => {
-    const timers = holdTimers.current;
-    return () => timers.forEach(clearTimeout);
-  }, []);
-
-  const groupOfDose = useMemo(
-    () => new Map(windows.flatMap((g) => g.map((d) => [`${d.med.id}|${d.key}`, groupKey(g)] as const))),
-    [windows],
+  const today = useMemo(() => dosesForDay(meds, logs, now, now), [meds, logs, now]);
+  const doses = useMemo(() => [...lateDoses(meds, logs, now), ...today], [meds, logs, now, today]);
+  // (Only shown when nothing is left today.)
+  const next = useMemo(() => (doses.every(isDone) ? nextUp({ meds, logs, now }, doses) : null), [meds, logs, now, doses]);
+  // Doses that share a reminder notification are one group. Groups never change places.
+  const groups = useMemo(
+    () => splitIntoWindows(doses, (d) => d.at.getTime()).map((list) => ({ key: idOf(list[0]), list, state: groupState(list) })),
+    [doses],
   );
-  // Read through a ref so handleLog keeps one identity and the memoised rows don't all re-render.
-  const groupOf = useRef(groupOfDose);
-  useEffect(() => {
-    groupOf.current = groupOfDose;
-  }, [groupOfDose]);
 
-  const toggle = useCallback((key: string, isOpen: boolean) => {
-    setOpen((prev) => {
-      if (prev.has(key) === isOpen) return prev;
+  // A finished group folds to one line where it is, unless opened again. One just finished here is
+  // held open a moment (looking as it did, if it was due), and then folds.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set());
+  const [held, setHeld] = useState<ReadonlyMap<string, { due: boolean; folding: boolean }>>(() => new Map());
+  const foldTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(foldTimer.current), []);
+  const setOpen = (key: string, on: boolean) =>
+    setOpened((prev) => {
       const next = new Set(prev);
-      if (isOpen) next.add(key);
+      if (on) next.add(key);
       else next.delete(key);
       return next;
     });
-  }, []);
+  // One timer for all of them: folding moves what's below, so it waits for a pause between taps, or a
+  // tap meant for the next group could land on another medication. (`.is-sliding` ignores taps.)
+  const foldAfterPause = () => {
+    clearTimeout(foldTimer.current);
+    foldTimer.current = setTimeout(() => {
+      setHeld((h) => new Map([...h].map(([key, { due }]) => [key, { due, folding: true }])));
+      foldTimer.current = setTimeout(() => setHeld((h) => (h.size ? new Map() : h)), FOLD_MS);
+    }, FOLD_DELAY_MS);
+  };
+  const hold = (key: string, due: boolean) => {
+    setOpen(key, false);
+    setHeld((h) => new Map(h).set(key, { due, folding: false }));
+    foldAfterPause();
+  };
+  const sliding = groups.some((g) => held.get(g.key)?.folding && (g.state === 'taken' || g.state === 'skipped'));
 
-  const handleLog = useCallback<Props['onLog']>(
+  // Read through a ref so the handlers keep one identity and the memoised rows don't all re-render.
+  const latest = useRef(groups);
+  useEffect(() => {
+    latest.current = groups;
+  }, [groups]);
+  // Said to screen readers, since the change is otherwise only seen.
+  const [said, setSaid] = useState({ text: '', n: 0 });
+  // (Numbered, so the same words twice in a row are said twice.)
+  const say = (text: string) => setSaid((s) => ({ text, n: s.n + 1 }));
+  const status = (
+    <p className="visually-hidden" role="status">
+      <span key={said.n}>{said.text}</span>
+    </p>
+  );
+  const names = useRef(new Map<string, string>());
+  names.current = new Map(meds.map((m) => [m.id, m.name]));
+  // The button pressed is replaced by another: for the keyboard, the focus goes on to that one.
+  const panel = useRef<HTMLElement>(null);
+  const refocus = useRef<string | null>(null);
+  const keepFocus = (id: string) => {
+    if (document.activeElement?.closest?.('.today')) refocus.current = id;
+  };
+  useLayoutEffect(() => {
+    const id = refocus.current;
+    refocus.current = null;
+    if (!id || panel.current?.contains(document.activeElement)) return;
+    const row = [...(panel.current?.querySelectorAll<HTMLElement>('[data-dose]') ?? [])].find((el) => el.dataset.dose === id);
+    row?.querySelector<HTMLElement>('.dose-undo, .dose-take')?.focus({ preventScroll: true });
+  }, [logs]);
+  // Folding hides the button that has the focus: it goes on to the one that opens the group again.
+  useLayoutEffect(() => {
+    const hidden = document.activeElement?.closest?.('.today .is-folded > .fold');
+    hidden?.parentElement?.querySelector<HTMLElement>('.slot-toggle')?.focus({ preventScroll: true });
+  }, [held]);
+  // A due group also turns into a plain one (or back) at once, when only later doses are left in it:
+  // the rows move, so a tap this soon after was meant for what was there before.
+  const blocks = groups
+    .map((g) => {
+      const h = g.list.every(isDone) ? held.get(g.key) : undefined;
+      return g.state === 'due' || (h?.due && !h.folding) ? 1 : 0;
+    })
+    .join('');
+  const moved = useRef({ blocks, at: 0 });
+  useLayoutEffect(() => {
+    if (moved.current.blocks !== blocks) moved.current = { blocks, at: Date.now() };
+  }, [blocks]);
+  const justMoved = () => Date.now() - moved.current.at < DOUBLE_TAP_MS;
+  const lastTap = useRef({ id: '', at: 0 });
+  /** Whether this tap on a dose is the second half of a double tap. */
+  const isRepeat = (id: string) => {
+    if (justMoved()) return true;
+    const at = Date.now();
+    const repeat = lastTap.current.id === id && at - lastTap.current.at < DOUBLE_TAP_MS;
+    // (An ignored tap doesn't start the wait over, so the next one counts.)
+    if (!repeat) lastTap.current = { id, at };
+    return repeat;
+  };
+
+  const log = useCallback<Props['onLog']>(
     (medId, key, status) => {
-      const group = groupOf.current.get(`${medId}|${key}`);
-      if (group) {
-        // Logging in a group the user opened lets it fold again once it's done.
-        toggle(group, false);
-        setHeld((prev) => new Set(prev).add(group));
-        const timers = holdTimers.current;
-        clearTimeout(timers.get(group));
-        timers.set(
-          group,
-          setTimeout(() => {
-            timers.delete(group);
-            setHeld((prev) => {
-              const next = new Set(prev);
-              next.delete(group);
-              return next;
-            });
-          }, FOLD_DELAY_MS),
-        );
-      }
+      const id = `${medId}|${key}`;
+      const group = latest.current.find((g) => g.list.some((d) => idOf(d) === id));
+      if (group) hold(group.key, group.state === 'due');
+      keepFocus(id);
+      say(`${names.current.get(medId)} ${status}`);
       onLog(medId, key, status);
     },
-    [onLog, toggle],
+    [onLog],
   );
-  if (!doses.length) return null;
+  const handleLog = useCallback<Props['onLog']>(
+    (medId, key, status) => {
+      if (!isRepeat(`${medId}|${key}`)) log(medId, key, status);
+    },
+    [log],
+  );
+  const handleUndo = useCallback<Props['onUndo']>(
+    (medId, key) => {
+      const id = `${medId}|${key}`;
+      if (isRepeat(id)) return;
+      keepFocus(id);
+      say(`${names.current.get(medId)} not taken yet`);
+      foldAfterPause();
+      onUndo(medId, key);
+    },
+    [onUndo],
+  );
 
+  if (!doses.length) {
+    return (
+      <section className="today card today-none" aria-labelledby="today-title" ref={panel}>
+        {status}
+        <h2 id="today-title" tabIndex={-1}>Today</h2>
+        <p>No doses today.</p>
+        <p className="muted">{next ? `Next: ${next.name}, ${next.text}` : 'No doses coming up.'}</p>
+      </section>
+    );
+  }
+
+  const taken = today.filter((d) => d.status === 'taken').length;
+  const takeTogether = (open: Dose[]) => {
+    if (justMoved()) return;
+    // (Not a repeat of a tap on one of them, however soon after: all of them are meant.)
+    open.forEach((d) => log(d.med.id, d.key, 'taken'));
+    say(`${open.map((d) => d.med.name).join(', ')} taken`);
+  };
+  // Separate scheduled doses of one medication can both be due.
+  // Keep those actions individual so a bulk tap can't record both by accident.
+  const dueNow = doses.filter((d) => d.status === 'due');
+  const canTakeTogether = new Set(dueNow.map((d) => d.med.id)).size === dueNow.length;
+
+  const rows = (list: Dose[], groupAt?: number) => (
+    <ul className="doses">
+      {list.map((d) => (
+        <TodayRow
+          key={idOf(d)}
+          med={d.med}
+          doseKey={d.key}
+          atMs={d.at.getTime()}
+          status={d.status}
+          onLog={handleLog}
+          onUndo={handleUndo}
+          onOpenMed={onOpenMed}
+          clockInLine={d.at.getTime() !== groupAt}
+        />
+      ))}
+    </ul>
+  );
   return (
-    <section className="today card" aria-labelledby="today-title">
+    <section className="today card" aria-labelledby="today-title" ref={panel}>
+      {status}
       <div className="today-head">
-        <h2 id="today-title">Today</h2>
-        <span className="muted">
-          {done} of {doses.length} taken
-        </span>
+        <h2 id="today-title" tabIndex={-1}>Today</h2>
+        <span className="muted">{today.length ? `${taken} of ${today.length} taken` : 'No doses today'}</span>
+        <div className="today-bar" aria-hidden>
+          {/* Slid in rather than resized, so it animates without a layout every frame. */}
+          <span style={{ transform: `translateX(${(taken / (today.length || 1)) * 100 - 100}%)` }} />
+        </div>
       </div>
-      <div className="today-bar" aria-hidden>
-        {/* Slid in rather than resized, so it animates without a layout every frame. */}
-        <span style={{ transform: `translateX(${(done / doses.length) * 100 - 100}%)` }} />
-      </div>
-      {/* Each reminder notification's doses share a rail coloured by how that group is going. */}
-      <ul className="today-rails">
-        {windows.map((group, i) => {
-          const key = groupKey(group);
-          const state = windowState(group);
-          const time = formatClock(group[0].at);
-          // Every dose in it was taken or skipped, so there's nothing left to do.
-          const finished = state === 'done' || state === 'skipped';
-          const folded = finished && !open.has(key) && !held.has(key);
-          const bodyId = `${idPrefix}-rail-${i}`;
+
+      <div className={`slots${sliding ? ' is-sliding' : ''}`}>
+        {groups.map(({ key, list, state }, i) => {
+          const time = clockOf(list[0].at, now);
+          const finished = state === 'taken' || state === 'skipped';
+          const hold = finished ? held.get(key) : undefined;
+          const folded = finished && !opened.has(key) && (!hold || hold.folding);
+          const block = state === 'due' || (hold?.due && !hold.folding);
+          const bodyId = `${idPrefix}-${i}`;
+          const open = list.filter((d) => d.status === 'due');
           return (
-            <li key={key} className={`today-rail rail-${state}${folded ? ' is-folded' : ''}`}>
+            <div key={key} className={`slot is-${state}${block ? ' due' : ''}${folded ? ' is-folded' : ''}`}>
               {finished ? (
-                <button
-                  type="button"
-                  className="rail-head rail-fold"
-                  aria-expanded={!folded}
-                  aria-controls={bodyId}
-                  onClick={() => toggle(key, folded)}
-                >
-                  <span className="rail-time">{time}</span>
-                  <span className="rail-summary">{doneSummary(group)}</span>
-                  <span className="rail-names" aria-hidden={!folded}>
-                    {group.map((d) => d.med.name).join(', ')}
-                  </span>
-                  <span className="rail-chevron" aria-hidden>
-                    ›
-                  </span>
-                </button>
-              ) : (
-                <div className="rail-head">
-                  <span className="rail-time">{time}</span>
+                <h3>
+                  <button type="button" className="slot-toggle" aria-expanded={!folded} aria-controls={bodyId} onClick={() => setOpen(key, folded || Boolean(hold))}>
+                    <span>{time}</span>
+                    <span className="slot-sum">
+                      {state === 'taken' && <Icon name="check" size={16} weight={2.6} />}
+                      {doneSummary(list)}
+                    </span>
+                    <span className="slot-names" aria-hidden={!folded}>
+                      {list.map((d) => d.med.name).join(', ')}
+                    </span>
+                    <Icon name="down" size={18} />
+                  </button>
+                </h3>
+              ) : state === 'due' ? (
+                <div className="due-head">
+                  <div>
+                    <h3>Due now</h3>
+                    <p>{dueTimes(open, now)}</p>
+                  </div>
+                  {canTakeTogether && open.length > 1 && (
+                    <button type="button" className="due-all" onClick={() => takeTogether(open)}>
+                      {open.length === 2 ? 'Take both' : `Take all ${open.length}`}
+                    </button>
+                  )}
                 </div>
+              ) : (
+                <h3>
+                  {time}
+                  {state === 'missed' && ', missed'}
+                </h3>
               )}
-              <div className="rail-body" id={bodyId}>
-                <ul className="today-list">
-                  {group.map((d) => (
-                    <TodayRow
-                      key={`${d.med.id}|${d.key}`}
-                      med={d.med}
-                      doseKey={d.key}
-                      atMs={d.at.getTime()}
-                      status={d.status}
-                      onLog={handleLog}
-                      onUndo={onUndo}
-                      onOpenMed={onOpenMed}
-                      clockInLine={d.at.getTime() !== group[0].at.getTime()}
-                    />
-                  ))}
-                </ul>
+              <div className={`fold${state === 'due' || hold?.due ? ' due-rows' : ''}`} id={bodyId}>
+                <div>{rows(list, list[0].at.getTime())}</div>
               </div>
-            </li>
+            </div>
           );
         })}
-      </ul>
+        {doses.every(isDone) && <p className="today-done">All done for today. {next ? `Next dose ${next.text}.` : 'No doses coming up.'}</p>}
+      </div>
     </section>
   );
 });

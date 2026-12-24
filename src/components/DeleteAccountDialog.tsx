@@ -3,6 +3,7 @@ import { deleteAccount, type DeleteStep } from '../lib/account';
 import type { User } from '../lib/auth';
 import { describeKeyError, type SyncHandle } from '../lib/sync';
 import { SyncCryptoError } from '../lib/syncCrypto';
+import { Alert } from './Icon';
 import { Modal } from './Modal';
 
 interface Props {
@@ -85,28 +86,27 @@ export function DeleteAccountDialog({ user, sync, medicationCount, doseLogCount,
     <Modal
       title={google ? 'Delete account' : 'Delete all data'}
       onClose={busy ? () => {} : onClose}
-      maxWidth={480}
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn btn-lg" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button type="submit" form={`${id}-form`} className="btn btn-danger" disabled={!confirmed || busy} aria-busy={busy}>
+          <button type="submit" form={`${id}-form`} className="btn btn-danger btn-lg" disabled={!confirmed || busy} aria-busy={busy}>
             {busy ? 'Deleting…' : google ? 'Delete account' : 'Delete all data'}
           </button>
         </>
       }
     >
-      <form id={`${id}-form`} onSubmit={submit} style={{ display: 'grid', gap: 14 }}>
+      <form id={`${id}-form`} onSubmit={submit} className="delete-account-form">
         {google ? (
           <>
             <p>This permanently deletes your Dosely account and everything stored for it:</p>
-            <ul style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 4 }}>
+            <ul>
               <li>{what}, on this device and in the cloud</li>
               <li>Your encrypted cloud copy and its encryption settings</li>
               <li>Your Dosely sign-in and the reminders on this device</li>
             </ul>
-            <p className="muted" style={{ fontSize: '0.9rem' }}>
+            <p className="field-hint">
               Your Google account itself isn't affected. Other devices signed in to this account remove their copies
               the next time they're online with Dosely open.
             </p>
@@ -118,18 +118,17 @@ export function DeleteAccountDialog({ user, sync, medicationCount, doseLogCount,
           </p>
         )}
 
-        <div className="alert alert-warning" role="note">
-          This can't be undone.{' '}
-          {medicationCount > 0 && (
-            <>
-              Want a copy first?{' '}
-              <button type="button" className="btn-link" onClick={onExport} disabled={busy}>
-                Export a backup
-              </button>
-              .
-            </>
+        <Alert
+          kind="warning"
+          role="note"
+          actions={medicationCount > 0 && (
+            <button type="button" className="btn btn-sm" onClick={onExport} disabled={busy}>
+              Export a backup
+            </button>
           )}
-        </div>
+        >
+          This can't be undone.{medicationCount > 0 && ' Want a copy first?'}
+        </Alert>
 
         <div className="field">
           <label htmlFor={`${id}-confirm`}>
@@ -154,11 +153,7 @@ export function DeleteAccountDialog({ user, sync, medicationCount, doseLogCount,
             {STEP_TEXT[step]}
           </div>
         )}
-        {error && (
-          <div className="alert alert-error" role="alert">
-            {error}
-          </div>
-        )}
+        {error && <Alert kind="error" role="alert">{error}</Alert>}
       </form>
     </Modal>
   );

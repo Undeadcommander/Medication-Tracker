@@ -1,8 +1,10 @@
-import { memo, useMemo } from 'react';
-import { describeSchedule } from '../../shared/schedule';
+import { memo, useMemo, type CSSProperties } from 'react';
 import type { DoseLog, Medication } from '../../shared/types';
-import { dosesForDay, formatWhen, nextDoseFor, supplyDaysLeft } from '../lib/doses';
+import { dosesForDay, formatClock, formatDayName, nextDoseFor, supplyDaysLeft } from '../lib/doses';
+import { shortSchedule, strengthText } from '../lib/medText';
 import { logsByMed, supplyOnHand } from '../lib/supply';
+import { Icon } from './Icon';
+import { MedIcon } from './MedIcon';
 
 interface Props {
   med: Medication;
@@ -34,66 +36,42 @@ function MedTileView({ med, medLogs, onHand, now, onOpen }: Props) {
   const takenToday = today.filter((d) => d.status === 'taken').length;
   const next = nextDoseFor(med, medLogs, now, today);
   const daysLeft = supplyDaysLeft(med, onHand, now);
-  const lowSupply = daysLeft !== null && daysLeft <= 7;
-  const purpose = med.drugInfo?.purpose;
-  const subtitle = [med.dosage, med.quantityPerDose && med.form ? `${med.quantityPerDose} × ${med.form}` : med.form]
-    .filter(Boolean)
-    .join(' · ');
+  const due = next?.status === 'due';
 
   return (
-    <button type="button" className="tile card" onClick={() => onOpen(med.id)} style={{ '--accent': med.color } as React.CSSProperties}>
-      <span className="tile-accent" aria-hidden />
+    <button type="button" id={`med-${med.id}`} className="tile card" onClick={() => onOpen(med.id)} style={{ '--med': med.color } as CSSProperties}>
       <span className="tile-head">
         <span className="tile-title">
-          <span className="tile-name">{med.name}</span>
-          {subtitle && <span className="tile-sub">{subtitle}</span>}
+          <span className="tile-name">
+            {med.name}
+            {!med.notificationsEnabled && (
+              <span className="tile-off" role="img" aria-label="Reminders off" title="Reminders off">
+                <Icon name="belloff" size={16} />
+              </span>
+            )}
+          </span>
+          <span className="tile-sub">{strengthText(med)}</span>
         </span>
-        <span
-          className={`tile-bell ${med.notificationsEnabled ? 'on' : ''}`}
-          title={med.notificationsEnabled ? 'Reminders on' : 'Reminders off'}
-          aria-label={med.notificationsEnabled ? 'Reminders on' : 'Reminders off'}
-        >
-          {med.notificationsEnabled ? '🔔' : '🔕'}
-        </span>
+        <MedIcon form={med.form} color={med.color} name={med.name} />
       </span>
-
-      {purpose && <span className="tile-purpose">{purpose}</span>}
-
       <span className="tile-rows">
-        <span className="tile-row">
-          <span className="tile-label">Schedule</span>
-          <span>{describeSchedule(med.schedule)}</span>
+        <span>Schedule</span>
+        <span>{shortSchedule(med.schedule)}</span>
+        <span>Next</span>
+        <span className={due ? 'tile-next is-due' : 'tile-next'}>
+          {due ? 'Due now' : next ? `${formatDayName(next.at, now)}, ${formatClock(next.at)}` : 'No upcoming doses'}
         </span>
-        <span className="tile-row">
-          <span className="tile-label">Next dose</span>
-          <span className={next?.status === 'due' ? 'tile-due' : ''}>
-            {next ? (next.status === 'due' ? `Due ${formatWhen(next.at, now)}` : formatWhen(next.at, now)) : 'No upcoming doses'}
-          </span>
-        </span>
-        {med.instructions && (
-          <span className="tile-row">
-            <span className="tile-label">Instructions</span>
-            <span>{med.instructions}</span>
-          </span>
-        )}
       </span>
-
       <span className="tile-foot">
-        {today.length > 0 ? (
-          <span className="tile-progress" aria-label={`${takenToday} of ${today.length} doses taken today`}>
-            {today.map((d) => (
-              <span key={d.key} className={`dot dot-${d.status}`} />
-            ))}
-            <span className="muted">
-              {takenToday}/{today.length} today
-            </span>
-          </span>
-        ) : (
-          <span className="muted">No doses today</span>
-        )}
+        <span className="tile-today">
+          {today.map((d) => (
+            <span key={d.key} className={`dot dot-${d.status}`} aria-hidden />
+          ))}
+          {today.length ? `${takenToday} of ${today.length} today` : 'No doses today'}
+        </span>
         {typeof onHand === 'number' && (
-          <span className={`chip ${lowSupply ? 'chip-warn' : ''}`}>
-            {onHand} left{daysLeft !== null ? ` · ~${daysLeft}d` : ''}
+          <span className={`chip${daysLeft !== null && daysLeft <= 7 ? ' chip-warn' : ''}`}>
+            {daysLeft === null ? `${onHand} left` : `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`}
           </span>
         )}
       </span>
@@ -123,7 +101,7 @@ interface GridProps {
   onOpen: (id: string) => void;
 }
 
-/** The medication tiles. Memoised as a whole so opening/closing dialogs doesn't touch 500 tiles. */
+/** The medication tiles. Memoised as a whole so opening/closing panes doesn't touch 500 tiles. */
 export const MedGrid = memo(function MedGrid({ meds, logs, now, onOpen }: GridProps) {
   const byMed = logsByMed(logs); // cached per log array
   const onHand = useMemo(() => new Map(meds.map((m) => [m.id, supplyOnHand(m, logs)])), [meds, logs]);

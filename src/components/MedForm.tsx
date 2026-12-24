@@ -1,13 +1,30 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { applyScheduleEdit, makeSchedule, normalizeTimes, toDateKey } from '../../shared/schedule';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { applyScheduleEdit, describeSchedule, makeSchedule, normalizeTimes, toDateKey } from '../../shared/schedule';
 import type { DoseLog, DrugInfo, Medication } from '../../shared/types';
-import { fetchDrugInfo, parseStrengthLabel } from '../lib/drugLookup';
+import { fetchDrugInfo, parseStrengthLabel, searchDrugs, type DrugStrength } from '../lib/drugLookup';
 import { MED_COLORS, newId } from '../lib/store';
 import { scheduleEditTime } from '../lib/doses';
+import { animatesOut } from '../lib/leave';
 import { supplyOnHand } from '../lib/supply';
+import { Select, Stepper } from './controls';
+import { Alert, Icon } from './Icon';
 import { MedicationNameInput } from './MedicationNameInput';
-import { Modal } from './Modal';
-import { restartDate, ScheduleEditor, type RestartDay } from './ScheduleEditor';
+import { MedIcon } from './MedIcon';
+import { ConfirmBar, Pane } from './Pane';
+import { DateField } from './pickers';
+import { earliestEnd, restartDate, ScheduleEditor, type RestartDay } from './ScheduleEditor';
+import '../styles/medication.css';
+
+/** What's been filled in so far, so leaving the form for another view doesn't lose it. */
+export interface MedFormDraft {
+  /** `updatedAt` of the medication being edited: a draft of an older version isn't used. */
+  base: string | undefined;
+  med: Medication;
+  shownSupply: number | undefined;
+  lookup: Lookup;
+  restart: RestartDay;
+  more: boolean;
+}
 
 interface Props {
   initial?: Medication;
@@ -17,11 +34,18 @@ interface Props {
   /** `supplyShownAs`: the on-hand count the form opened with (a different value is a new count). */
   onSave: (med: Medication, supplyShownAs?: number) => void;
   onClose: () => void;
-  /** Show only the schedule (frequency, times, end date): the "Change schedule" dialog. Needs `initial`. */
+  /** Show only the schedule (frequency, times, end date): the "Change schedule" view. Needs `initial`. */
   scheduleOnly?: boolean;
+  /** What was filled in when the form was last left without closing it. */
+  draft?: MedFormDraft;
+  onDraft?: (draft: MedFormDraft) => void;
 }
 
-const FORMS = ['Tablet', 'Capsule', 'Extended-release tablet', 'Liquid', 'Suspension', 'Injection', 'Inhaler', 'Patch', 'Cream', 'Drops', 'Spray', 'Other'];
+/** `failed`: the databases couldn't be reached, which says nothing about the medication. */
+type Lookup = 'idle' | 'loading' | 'found' | 'none' | 'failed';
+
+const FORMS = ['Tablet', 'Capsule', 'Softgel', 'Extended-release tablet', 'Liquid', 'Suspension', 'Injection', 'Inhaler', 'Patch', 'Cream', 'Drops', 'Spray', 'Other'];
+const COLOR_NAMES = ['Teal', 'Blue', 'Purple', 'Pink', 'Orange', 'Gold', 'Green', 'Gray'];
 
 function blankMed(colorIndex: number): Medication {
   const now = new Date().toISOString();
@@ -42,57 +66,148 @@ function hasUsefulInfo(info: DrugInfo): boolean {
   return Boolean(info.rxcui || info.genericName || info.purpose || info.indications);
 }
 
-export function MedForm({ initial, logs, existingCount, onSave, onClose, scheduleOnly = false }: Props) {
-  const uid = useId();
-  // The supply field shows (and saves) what's on hand now, not the stored baseline count.
-  const [shownSupply] = useState(() => (initial ? supplyOnHand(initial, logs) : undefined));
-  const [med, setMed] = useState<Medication>(() =>
-    initial ? { ...initial, supplyRemaining: shownSupply } : blankMed(existingCount),
+const norm = (s: string | undefined) => (s ?? '').trim().toLowerCase();
+
+/** What the user can fill in, to tell whether anything was. */
+const filledIn = (m: Medication) =>
+  JSON.stringify(
+    [m.name, m.dosage, m.form, m.quantityPerDose, m.instructions, m.supplyRemaining, m.refillDate, m.prescriber, m.pharmacy, m.notes, m.color, m.notificationsEnabled, m.schedule].map(
+      (v) => v ?? '',
+    ),
   );
-  const [lookup, setLookup] = useState<'idle' | 'loading' | 'found' | 'none'>(initial?.drugInfo ? 'found' : 'idle');
+
+interface StrengthChoice {
+  rxcui: string;
+  text: string;
+  dosage: string;
+  form?: string;
+}
+
+/** The strengths a medication comes in, as short as they can be told apart: "10 mg", else "10 mg tablet". */
+function strengthChoices(strengths: DrugStrength[]): StrengthChoice[] {
+  const all = strengths.map((s) => ({ rxcui: s.rxcui, label: s.label, ...parseStrengthLabel(s.label) }));
+  const seen = new Set<string>();
+  const out: StrengthChoice[] = [];
+  for (const { rxcui, label, dosage, form } of all) {
+    const same = all.filter((x) => x.dosage === dosage);
+    const text = same.every((x) => x.form === form) ? dosage : form ? `${dosage} ${form.toLowerCase()}` : label;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    out.push({ rxcui, text, dosage, form });
+  }
+  return out;
+}
+
+export function MedForm({ initial, logs, existingCount, onSave, onClose, scheduleOnly = false, draft: saved, onDraft }: Props) {
+  const uid = useId();
+  const [base] = useState(initial?.updatedAt);
+  const [draft] = useState(() => (saved && saved.base === base ? saved : undefined));
+  // The supply field shows (and saves) what's on hand now, not the stored baseline count.
+  const [shownSupply] = useState(() => (draft ? draft.shownSupply : initial ? supplyOnHand(initial, logs) : undefined));
+  const [med, setMed] = useState<Medication>(
+    () => draft?.med ?? (initial ? { ...initial, supplyRemaining: shownSupply } : blankMed(existingCount)),
+  );
+  // (A lookup under way when the form was left is started again by the name effect below.)
+  const [lookup, setLookup] = useState<Lookup>(() =>
+    draft ? (draft.lookup === 'loading' ? 'idle' : draft.lookup) : initial?.drugInfo ? 'found' : 'idle',
+  );
   const [error, setError] = useState<string | null>(null);
-  const [restart, setRestart] = useState<RestartDay>('today');
-  const lookupFor = useRef<string>(initial?.drugInfo ? initial.name.toLowerCase() : '');
+  const [restart, setRestart] = useState<RestartDay>(draft?.restart ?? 'today');
+  const [more, setMore] = useState(draft?.more ?? false);
+  // As typed: "1." isn't a finished number yet.
+  const [supply, setSupply] = useState(String(med.supplyRemaining ?? ''));
+  /** The strengths offered for `name`, and whether "Other" was chosen instead. */
+  const [offered, setOffered] = useState<{ name: string; choices: StrengthChoice[] } | null>(null);
+  const [other, setOther] = useState(false);
+  const lookupFor = useRef<string>(lookup === 'found' || lookup === 'none' ? norm(med.name) : '');
   const abortRef = useRef<AbortController | null>(null);
 
-  const set = <K extends keyof Medication>(k: K, v: Medication[K]) => setMed((m) => ({ ...m, [k]: v }));
+  const onDraftRef = useRef(onDraft);
+  onDraftRef.current = onDraft;
+  const touched = useRef(Boolean(draft));
+  useEffect(() => {
+    if (!touched.current) return;
+    onDraftRef.current?.({ base, med, shownSupply, lookup, restart, more });
+  }, [base, med, shownSupply, lookup, restart, more]);
+
+  const update = (fn: (m: Medication) => Medication) => {
+    touched.current = true;
+    setMed(fn);
+  };
+  const set = <K extends keyof Medication>(k: K, v: Medication[K]) => update((m) => ({ ...m, [k]: v }));
 
   const runLookup = (name: string, rxcui?: string) => {
-    const key = name.trim().toLowerCase();
+    const key = norm(name);
     if (key.length < 3) return;
     lookupFor.current = key;
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    setLookup('loading');
+    // (A picked strength only adds detail: what's found already stays up meanwhile.)
+    setLookup((l) => (rxcui && l === 'found' ? l : 'loading'));
     fetchDrugInfo(name.trim(), rxcui, ctrl.signal)
       .then((info) => {
         if (ctrl.signal.aborted) return;
-        if (hasUsefulInfo(info)) {
-          setMed((m) => ({ ...m, drugInfo: info }));
-          setLookup('found');
-        } else {
-          setMed((m) => ({ ...m, drugInfo: undefined }));
-          setLookup('none');
-        }
+        const found = hasUsefulInfo(info);
+        setMed((m) => ({ ...m, drugInfo: found ? info : undefined }));
+        setLookup(found ? 'found' : 'none');
       })
       .catch(() => {
-        if (!ctrl.signal.aborted) setLookup('none');
+        if (!ctrl.signal.aborted) setLookup((l) => (l === 'found' ? l : 'failed'));
       });
   };
 
   // Auto-recognize typed names (no suggestion picked) after the user pauses.
   useEffect(() => {
-    const key = med.name.trim().toLowerCase();
-    if (key.length < 3 || key === lookupFor.current) return;
+    const key = norm(med.name);
+    if (scheduleOnly || key.length < 3 || key === lookupFor.current) return;
+    // Editing one that isn't in the databases: only looked up again once its name changes.
+    if (initial && key === norm(initial.name)) return;
     const t = setTimeout(() => runLookup(med.name), 1200);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [med.name]);
 
+  // A known medication (being edited, or picked up from a draft): offer its strengths again.
+  useEffect(() => {
+    if (scheduleOnly || !med.drugInfo) return;
+    const ctrl = new AbortController();
+    const name = med.name;
+    searchDrugs(name, ctrl.signal)
+      .then((found) => {
+        // The same name can come as a pill and as a liquid: the one this strength belongs to.
+        const lists = found.filter((s) => norm(s.name) === norm(name)).map((s) => strengthChoices(s.strengths));
+        const own = lists.length > 1 ? lists.filter((l) => l.some((c) => c.dosage === med.dosage)) : lists;
+        if (!ctrl.signal.aborted && own.length === 1) setOffered((o) => o ?? { name: norm(name), choices: own[0] });
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  const submit = (e: React.FormEvent) => {
+  // Closing (the cross, Escape, Back) with something filled in asks first.
+  const [unchanged] = useState(() => filledIn(initial ? { ...initial, supplyRemaining: shownSupply } : blankMed(existingCount)));
+  const [leaving, setLeaving] = useState<HTMLElement | null>(null);
+  const close = () => {
+    if (restart === 'today' && filledIn(med) === unchanged) return onClose();
+    setLeaving((l) => l ?? (document.activeElement as HTMLElement | null) ?? document.body);
+  };
+  const leaveBar = leaving && (
+    <ConfirmBar
+      question={initial ? 'Discard your changes?' : 'Discard this medication?'}
+      stay="Keep editing"
+      go="Discard"
+      onStay={() => {
+        setLeaving(null);
+        leaving.focus();
+      }}
+      onGo={onClose}
+    />
+  );
+
+  const submit = (e: FormEvent) => {
     e.preventDefault();
     const name = med.name.trim();
     if (!name) return setError('Enter a medication name.');
@@ -102,6 +217,9 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
     }
     if (s.preset === 'custom' && s.unit === 'week' && !s.weekdays?.length) return setError('Choose at least one day of the week.');
     if (s.endDate && s.endDate < s.startDate) return setError('The end date must be after the start date.');
+    if (s.endDate && scheduleOnly && s.endDate < earliestEnd(s.startDate, restart)) {
+      return setError(`The end date can't be before the new schedule starts (${restart}).`);
+    }
     const edited = { ...s, times: s.useSpecificTimes ? normalizeTimes(s.times) : s.times };
     // An edited rule applies from now on (or from the day chosen); earlier doses keep the rule they
     // were logged against.
@@ -114,162 +232,198 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
     } else if (initial) {
       schedule = applyScheduleEdit(initial.schedule, edited, scheduleEditTime(initial, logs));
     }
-    onSave({
-      ...med,
-      name,
-      dosage: med.dosage.trim(),
-      instructions: med.instructions?.trim() || undefined,
-      notes: med.notes?.trim() || undefined,
-      prescriber: med.prescriber?.trim() || undefined,
-      pharmacy: med.pharmacy?.trim() || undefined,
-      schedule,
-    }, shownSupply);
+    touched.current = false; // saved: no draft to keep
+    onSave(
+      {
+        ...med,
+        // Added now, however long ago the form was opened: earlier doses don't count as missed.
+        ...(!initial && { createdAt: new Date().toISOString() }),
+        name,
+        dosage: med.dosage.trim(),
+        instructions: med.instructions?.trim() || undefined,
+        notes: med.notes?.trim() || undefined,
+        prescriber: med.prescriber?.trim() || undefined,
+        pharmacy: med.pharmacy?.trim() || undefined,
+        schedule,
+      },
+      shownSupply,
+    );
   };
 
-  const info = med.drugInfo;
-
   const errorAlert = error && (
-    <div className="alert alert-error" role="alert">
+    <Alert kind="error" role="alert">
       {error}
-    </div>
+    </Alert>
   );
 
   if (scheduleOnly && initial) {
     return (
-      <Modal
-        title={`Change schedule: ${initial.name}`}
-        onClose={onClose}
-        maxWidth={720}
-        footer={
-          <>
-            <button type="button" className="btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" form={`${uid}-form`} className="btn btn-primary">
-              Save schedule
-            </button>
-          </>
-        }
-      >
-        <form id={`${uid}-form`} className="medform" onSubmit={submit} noValidate>
+      <Pane title={`Change schedule: ${initial.name}`} onClose={close} back>
+        {leaveBar}
+        <form className="stack med-form schedule-form" onSubmit={submit} noValidate>
           <ScheduleEditor
             value={med.schedule}
             savedStartDate={initial.schedule.startDate}
             lockStartDate
             restart={restart}
-            onRestartChange={setRestart}
+            onRestartChange={(r) => {
+              touched.current = true;
+              setRestart(r);
+            }}
             onChange={(s) => set('schedule', s)}
           />
+          <div className="sched-summary">
+            <strong>
+              {describeSchedule(med.schedule)}, starting {restart}
+            </strong>
+            <span>
+              {restart === 'tomorrow'
+                ? "Today stays on your current schedule. Doses you've already logged don't change."
+                : "Doses you've already logged, including today's, don't change."}
+            </span>
+          </div>
           {errorAlert}
+          <div className="pane-foot">
+            <button type="button" className="btn btn-lg" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary btn-lg">
+              Save schedule
+            </button>
+          </div>
         </form>
-      </Modal>
+      </Pane>
     );
   }
 
+  const info = med.drugInfo;
+  const choices = offered && offered.name === norm(med.name) && offered.choices.length ? offered.choices : null;
+  const sameDosage = choices?.filter((c) => c.dosage === med.dosage) ?? [];
+  const chosen = sameDosage.find((c) => !c.form || norm(c.form) === norm(med.form)) ?? (sameDosage.length === 1 ? sameDosage[0] : undefined);
+  const typeStrength = !choices || other || (Boolean(med.dosage) && !chosen);
+  // Without a database entry to fill it in, the form is asked for up front.
+  const unknown = lookup === 'none' || lookup === 'failed' || (lookup === 'idle' && Boolean(initial) && !info);
+  const forms = med.form && !FORMS.some((f) => norm(f) === norm(med.form)) ? [med.form, ...FORMS] : FORMS;
+  const what = info && (info.purpose ?? info.drugClasses[0] ?? 'Recognized medication');
+  const generic = info?.genericName && norm(info.genericName) !== norm(med.name) ? `${info.genericName}. ` : '';
+
+  const formField = (
+    <div className="field">
+      <span className="field-label" id={`${uid}-form-label`}>
+        Form
+      </span>
+      <Select
+        labelledBy={`${uid}-form-label`}
+        options={forms}
+        value={forms.find((f) => norm(f) === norm(med.form))}
+        placeholder="Select a form"
+        icon={(f) => <MedIcon form={f} color={med.color} name={med.name} size={30} />}
+        onChange={(f) => set('form', f)}
+      />
+    </div>
+  );
+
   return (
-    <Modal
-      title={initial ? `Edit ${initial.name}` : 'Add medication'}
-      onClose={onClose}
-      maxWidth={720}
-      footer={
-        <>
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" form={`${uid}-form`} className="btn btn-primary">
-            {initial ? 'Save changes' : 'Add medication'}
-          </button>
-        </>
-      }
-    >
-      <form id={`${uid}-form`} className="medform" onSubmit={submit} noValidate>
+    <Pane title={initial ? `Edit ${initial.name}` : 'Add medication'} onClose={close}>
+      {leaveBar}
+      <form className="stack med-form" onSubmit={submit} noValidate>
         <div className="field">
           <label htmlFor={`${uid}-name`}>Medication name</label>
           <MedicationNameInput
             id={`${uid}-name`}
             value={med.name}
-            autoFocus={!initial}
+            autoFocus={!initial && !draft}
             onChange={(text) => {
-              if (text.trim().toLowerCase() !== lookupFor.current) {
+              if (norm(text) !== lookupFor.current) {
                 // The name no longer matches the looked-up drug: drop its info and any lookup in flight.
                 abortRef.current?.abort();
                 lookupFor.current = '';
-                setMed((m) => ({ ...m, name: text, drugInfo: undefined }));
+                update((m) => ({ ...m, name: text, drugInfo: undefined }));
                 setLookup('idle');
               } else {
                 set('name', text);
               }
             }}
-            onPick={({ name, strength }) => {
-              setMed((m) => {
-                const next = { ...m, name };
-                if (strength) {
-                  const parsed = parseStrengthLabel(strength.label);
-                  next.dosage = parsed.dosage;
-                  if (parsed.form) next.form = parsed.form;
-                }
-                return next;
-              });
-              runLookup(name, strength?.rxcui);
+            onPick={({ name, strengths, typed }) => {
+              setOffered({ name: norm(name), choices: strengthChoices(strengths) });
+              setOther(false);
+              if (!typed) set('name', name);
+              if (norm(name) !== lookupFor.current) runLookup(name);
             }}
           />
-          <div className="lookup-status" aria-live="polite">
-            {lookup === 'loading' && <span className="muted">Looking up medication info…</span>}
-            {lookup === 'found' && info && (
-              <span className="lookup-found">
-                ✓ {info.genericName && info.genericName.toLowerCase() !== med.name.toLowerCase() ? `${info.genericName} · ` : ''}
-                {info.purpose ?? info.drugClasses[0] ?? 'Recognized medication'}
-              </span>
+          <p className={`lookup${lookup === 'found' ? ' is-found' : ''}`} aria-live="polite">
+            {lookup === 'loading' ? (
+              'Looking it up…'
+            ) : lookup === 'found' && what ? (
+              <>
+                <Icon name="check" size={18} weight={2.5} />
+                <span className="clamp">
+                  {generic}
+                  {what}
+                </span>
+              </>
+            ) : lookup === 'none' ? (
+              'Not in the drug databases. You can still add it with your own details.'
+            ) : lookup === 'failed' ? (
+              "Couldn't reach the drug databases. You can still add it with your own details."
+            ) : (
+              !initial && norm(med.name).length < 3 && 'Start typing and Dosely fills in the strengths.'
             )}
-            {lookup === 'none' && (
-              <span className="muted">Not found in drug databases. You can still add it with your own details.</span>
-            )}
-          </div>
+          </p>
         </div>
 
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor={`${uid}-dosage`}>Strength / dose</label>
-            <input
-              id={`${uid}-dosage`}
-              className="input"
-              placeholder="e.g. 10 mg"
-              maxLength={100}
-              value={med.dosage}
-              onChange={(e) => set('dosage', e.target.value)}
-            />
+        <div className={unknown ? 'form-grid form-grid-wide' : undefined}>
+          <div className="field" role="group" aria-labelledby={`${uid}-dosage-label`}>
+            <label id={`${uid}-dosage-label`} htmlFor={typeStrength ? `${uid}-dosage` : undefined}>
+              Strength
+            </label>
+            {choices && (
+              <div className="picks">
+                {choices.map((c) => (
+                  <button
+                    key={c.text}
+                    type="button"
+                    className="pick"
+                    aria-pressed={!other && c === chosen}
+                    onClick={() => {
+                      setOther(false);
+                      update((m) => ({ ...m, dosage: c.dosage, form: c.form ?? m.form }));
+                      runLookup(med.name, c.rxcui);
+                    }}
+                  >
+                    {c.text}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="pick"
+                  aria-pressed={typeStrength}
+                  onClick={() => {
+                    setOther(true);
+                    if (chosen) set('dosage', '');
+                  }}
+                >
+                  Other
+                </button>
+              </div>
+            )}
+            {typeStrength && (
+              <input
+                id={`${uid}-dosage`}
+                className="input"
+                placeholder="e.g. 10 mg"
+                maxLength={100}
+                autoComplete="off"
+                autoFocus={other}
+                value={med.dosage}
+                onChange={(e) => set('dosage', e.target.value)}
+              />
+            )}
           </div>
-          <div className="field">
-            <label htmlFor={`${uid}-dform`}>Form</label>
-            <input
-              id={`${uid}-dform`}
-              className="input"
-              list={`${uid}-forms`}
-              placeholder="e.g. Tablet"
-              maxLength={100}
-              value={med.form ?? ''}
-              onChange={(e) => set('form', e.target.value || undefined)}
-            />
-            <datalist id={`${uid}-forms`}>
-              {FORMS.map((f) => (
-                <option key={f} value={f} />
-              ))}
-            </datalist>
-          </div>
-          <div className="field">
-            <label htmlFor={`${uid}-qty`}>Amount per dose</label>
-            <input
-              id={`${uid}-qty`}
-              className="input"
-              type="number"
-              inputMode="decimal"
-              min={0.25}
-              step={0.25}
-              value={med.quantityPerDose ?? ''}
-              onChange={(e) => set('quantityPerDose', e.target.value ? Math.max(0, Number(e.target.value)) : undefined)}
-            />
-          </div>
+          {unknown && formField}
         </div>
+
+        <ScheduleEditor value={med.schedule} savedStartDate={initial?.schedule.startDate} onChange={(s) => set('schedule', s)} />
 
         <div className="field">
           <label htmlFor={`${uid}-instr`}>Instructions</label>
@@ -283,107 +437,147 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
           />
         </div>
 
-        <ScheduleEditor
-          value={med.schedule}
-          savedStartDate={initial?.schedule.startDate}
-          onChange={(s) => set('schedule', s)}
-        />
-
-        <label className="switch-row notify-row">
-          <input
-            type="checkbox"
-            role="switch"
-            checked={med.notificationsEnabled}
-            onChange={(e) => set('notificationsEnabled', e.target.checked)}
-          />
-          <span>
-            <strong>Remind me</strong>
-            <span className="field-hint" style={{ display: 'block' }}>
-              Sends a notification at each scheduled dose time. Turn on notifications for this device in the account menu.
+        <div className="form-rows">
+          <label className="form-row">
+            <span>
+              <strong>Remind me</strong>
+              <span className="field-hint">At each dose time</span>
             </span>
-          </span>
-        </label>
-
-        <details className="more-details">
-          <summary>More details: supply, refill, prescriber, color</summary>
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor={`${uid}-supply`}>Supply on hand</label>
-              <input
-                id={`${uid}-supply`}
-                className="input"
-                type="number"
-                inputMode="numeric"
-                min={0}
-                placeholder="e.g. 30"
-                value={med.supplyRemaining ?? ''}
-                onChange={(e) => set('supplyRemaining', e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)))}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor={`${uid}-refill`}>Refill date</label>
-              <input
-                id={`${uid}-refill`}
-                className="input"
-                type="date"
-                value={med.refillDate ?? ''}
-                onChange={(e) => set('refillDate', e.target.value || undefined)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor={`${uid}-prescriber`}>Prescriber</label>
-              <input
-                id={`${uid}-prescriber`}
-                className="input"
-                maxLength={200}
-                value={med.prescriber ?? ''}
-                onChange={(e) => set('prescriber', e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor={`${uid}-pharmacy`}>Pharmacy</label>
-              <input
-                id={`${uid}-pharmacy`}
-                className="input"
-                maxLength={200}
-                value={med.pharmacy ?? ''}
-                onChange={(e) => set('pharmacy', e.target.value)}
-              />
-            </div>
-          </div>
-          <div className="field">
-            <span className="field-label" id={`${uid}-color`}>
-              Tile color
-            </span>
-            <div className="colors" role="radiogroup" aria-labelledby={`${uid}-color`}>
-              {MED_COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  role="radio"
-                  aria-checked={med.color === c}
-                  aria-label={c}
-                  className={`color ${med.color === c ? 'on' : ''}`}
-                  style={{ background: c }}
-                  onClick={() => set('color', c)}
-                />
-              ))}
-            </div>
-          </div>
-          <div className="field">
-            <label htmlFor={`${uid}-notes`}>Notes</label>
-            <textarea
-              id={`${uid}-notes`}
-              className="textarea"
-              maxLength={5000}
-              value={med.notes ?? ''}
-              onChange={(e) => set('notes', e.target.value)}
+            <input
+              type="checkbox"
+              role="switch"
+              className="switch"
+              checked={med.notificationsEnabled}
+              onChange={(e) => set('notificationsEnabled', e.target.checked)}
             />
-          </div>
-        </details>
+          </label>
+          <button
+            type="button"
+            className="form-row"
+            aria-expanded={more}
+            aria-controls={`${uid}-more`}
+            onClick={() => {
+              touched.current = true;
+              setMore((o) => !o);
+            }}
+          >
+            <span>
+              <strong>More details</strong>
+              <span className="field-hint">{unknown ? 'Amount' : 'Form, amount'}, supply, refill, prescriber, color, notes</span>
+            </span>
+            <Icon name="down" size={18} />
+          </button>
+          {more && (
+            <div ref={animatesOut} className="stack form-more" id={`${uid}-more`}>
+              <div className="form-grid">
+                {!unknown && formField}
+                <div className="field">
+                  <label htmlFor={`${uid}-qty`}>Amount per dose</label>
+                  <Stepper
+                    id={`${uid}-qty`}
+                    label="Amount per dose"
+                    value={med.quantityPerDose}
+                    min={0.25}
+                    step={0.5}
+                    optional
+                    onChange={(n) => set('quantityPerDose', n)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`${uid}-supply`}>Supply on hand</label>
+                  <input
+                    id={`${uid}-supply`}
+                    className="input"
+                    inputMode="decimal"
+                    autoComplete="off"
+                    placeholder="e.g. 30"
+                    value={supply}
+                    onChange={(e) => {
+                      const text = e.target.value.replace(',', '.');
+                      if (!/^\d{0,6}\.?\d*$/.test(text)) return;
+                      setSupply(text);
+                      set('supplyRemaining', /\d/.test(text) ? Number(text) : undefined);
+                    }}
+                  />
+                </div>
+                <div className="field">
+                  <label id={`${uid}-refill-label`} htmlFor={`${uid}-refill`}>
+                    Refill date
+                  </label>
+                  <DateField
+                    id={`${uid}-refill`}
+                    labelledBy={`${uid}-refill-label`}
+                    value={med.refillDate}
+                    empty="Not set"
+                    clearLabel="No refill date"
+                    onChange={(d) => set('refillDate', d)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`${uid}-prescriber`}>Prescriber</label>
+                  <input
+                    id={`${uid}-prescriber`}
+                    className="input"
+                    maxLength={200}
+                    value={med.prescriber ?? ''}
+                    onChange={(e) => set('prescriber', e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`${uid}-pharmacy`}>Pharmacy</label>
+                  <input
+                    id={`${uid}-pharmacy`}
+                    className="input"
+                    maxLength={200}
+                    value={med.pharmacy ?? ''}
+                    onChange={(e) => set('pharmacy', e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="field">
+                <span className="field-label" id={`${uid}-color`}>
+                  Color
+                </span>
+                <div className="colors" role="radiogroup" aria-labelledby={`${uid}-color`}>
+                  {MED_COLORS.map((c, i) => (
+                    <label key={c} className="color" style={{ color: c }}>
+                      <input
+                        type="radio"
+                        name={`${uid}-color`}
+                        aria-label={COLOR_NAMES[i]}
+                        checked={med.color === c}
+                        onChange={() => set('color', c)}
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <div className="field">
+                <label htmlFor={`${uid}-notes`}>Notes</label>
+                <textarea
+                  id={`${uid}-notes`}
+                  className="input"
+                  placeholder="Anything worth remembering"
+                  maxLength={5000}
+                  value={med.notes ?? ''}
+                  onChange={(e) => set('notes', e.target.value)}
+                />
+              </div>
+            </div>
+          )}
+        </div>
 
         {errorAlert}
+        <div className="pane-foot form-foot">
+          <p>
+            <strong>{describeSchedule(med.schedule)}</strong>
+            {initial && <span>Schedule changes apply from now on. Logged doses stay as they are.</span>}
+          </p>
+          <button type="submit" className="btn btn-primary btn-lg" disabled={!med.name.trim()}>
+            {initial ? 'Save changes' : 'Add medication'}
+          </button>
+        </div>
       </form>
-    </Modal>
+    </Pane>
   );
 }

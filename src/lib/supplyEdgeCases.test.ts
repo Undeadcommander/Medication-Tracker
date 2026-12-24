@@ -88,4 +88,22 @@ describe('supplyDaysLeft', () => {
     expect(supplyDaysLeft(med(), 10, now)).toBe(10);
     expect(supplyDaysLeft(med({ quantityPerDose: 2 }), 10, now)).toBe(5);
   });
+  it("counts a short course's own doses, instead of spreading them over four weeks", () => {
+    // 3 a day for one more week, 11 left: gone in 3 days (it used to say 14 or more, with no warning).
+    const course = (endDate: string) =>
+      med({ schedule: { ...makeSchedule('custom', '2026-02-26'), useSpecificTimes: true, times: ['08:30', '13:00', '21:00'], unit: 'day', interval: 1, endDate } });
+    expect(supplyDaysLeft(course('2026-03-07'), 11, now)).toBe(3);
+    // Enough for every dose left: it never runs out.
+    expect(supplyDaysLeft(course('2026-03-03'), 9, now)).toBeNull();
+    expect(supplyDaysLeft(course('2026-03-03'), 8, now)).toBe(2);
+  });
+  it('goes past four weeks at the same rate, up to the end of the course', () => {
+    expect(supplyDaysLeft(med(), 90, now)).toBe(90);
+    expect(supplyDaysLeft(med({ schedule: { ...makeSchedule('daily', '2026-01-01'), endDate: '2026-05-01' } }), 90, now)).toBeNull();
+    expect(supplyDaysLeft(med({ schedule: { ...makeSchedule('daily', '2026-01-01'), endDate: '2026-12-01' } }), 90, now)).toBe(90);
+    // One dose short of the last day (Apr 5): that day counts too.
+    const almost = med({ schedule: { ...makeSchedule('daily', '2026-03-01'), endDate: '2026-04-05' } });
+    expect(supplyDaysLeft(almost, 35, now)).toBe(35);
+    expect(supplyDaysLeft(almost, 36, now)).toBeNull();
+  });
 });

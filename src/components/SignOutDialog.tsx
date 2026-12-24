@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { signOutAndClear, type SignOutProblem } from '../lib/account';
 import type { User } from '../lib/auth';
 import type { SyncHandle } from '../lib/sync';
+import { Alert } from './Icon';
 import { Modal } from './Modal';
 
 interface Props {
@@ -163,10 +164,10 @@ export function SignOutDialog({ user, sync, applyPendingTakes, locked = false, o
     );
     footer = (
       <>
-        <button type="button" className="btn" onClick={cancel} disabled={removing}>
+        <button type="button" className="btn btn-lg" onClick={cancel} disabled={removing}>
           Cancel
         </button>
-        <button type="button" className="btn btn-primary" disabled aria-busy>
+        <button type="button" className="btn btn-primary btn-lg" disabled aria-busy>
           Signing out…
         </button>
       </>
@@ -176,50 +177,50 @@ export function SignOutDialog({ user, sync, applyPendingTakes, locked = false, o
     const lines = unsyncedLines(problem);
     body = (
       <>
-        <div className="alert alert-warning" role="alert">
+        <Alert kind="warning" role="alert">
           <strong>You haven't been signed out.</strong> {REASON_TEXT[problem.reason]}
           {problem.message && problem.message !== REASON_TEXT[problem.reason] && <> ({problem.message})</>}
-        </div>
+        </Alert>
         {lines.length > 0 ? (
-          <>
-            <p>Not in the cloud yet:</p>
-            <ul style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 4 }}>
+          <div className="field">
+            <div className="field-label">Not in the cloud yet</div>
+            <ul>
               {lines.map((l) => (
                 <li key={l}>{l}</li>
               ))}
             </ul>
-          </>
+          </div>
         ) : (
           <p>Some changes on this device may not be in the cloud yet.</p>
         )}
-        <p className="muted" style={{ fontSize: '0.9rem' }}>
+        <p className="field-hint">
           Signing out removes everything from this device, so stay signed in until it's saved
           {problem.reason === 'offline' ? ' (try again once you are online)' : ''}
           {onExport ? ', or export a backup to keep a copy.' : '.'}
         </p>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+        <div className="account-actions">
           {(problem.reason === 'locked' || problem.reason === 'setup') && (
             <button type="button" className="btn btn-sm" onClick={onUnlock}>
-              {problem.reason === 'locked' ? '🔑 Unlock cloud sync' : '🔑 Set up encrypted sync'}
+              {problem.reason === 'locked' ? 'Unlock cloud sync' : 'Set up encrypted sync'}
             </button>
           )}
           {onExport && (
             <button type="button" className="btn btn-sm" onClick={onExport}>
-              🔐 Export a backup
+              Export a backup
             </button>
           )}
           <button type="button" className="btn btn-sm btn-ghost account-item-danger" onClick={() => setPhase({ kind: 'confirm', problem })}>
-            Sign out anyway…
+            Sign out anyway
           </button>
         </div>
       </>
     );
     footer = (
       <>
-        <button type="button" className="btn" onClick={cancel}>
+        <button type="button" className="btn btn-lg" onClick={cancel}>
           Stay signed in
         </button>
-        <button type="button" className="btn btn-primary" onClick={() => void run(false)}>
+        <button type="button" className="btn btn-primary btn-lg" onClick={() => void run(false)}>
           Try again
         </button>
       </>
@@ -228,40 +229,34 @@ export function SignOutDialog({ user, sync, applyPendingTakes, locked = false, o
     const problem = locked ? withoutDetails(phase.problem) : phase.problem;
     const lines = unsyncedLines(problem);
     body = (
-      <div className="alert alert-error" role="alert">
-        <p>
-          <strong>Delete unsaved changes?</strong>
-        </p>
-        <p>
-          {lines.length
-            ? `${lines.join('; ')}. These aren't in the cloud and will be permanently deleted along with everything else on this device.`
-            : "Anything on this device that isn't in the cloud will be permanently deleted along with everything else on it."}{' '}
-          This can't be undone.
-        </p>
-      </div>
+      <Alert kind="error" role="alert">
+        <strong>Delete unsaved changes?</strong>{' '}
+        {lines.length
+          ? `${lines.join('. ')}. These aren't in the cloud and will be permanently deleted along with everything else on this device.`
+          : "Anything on this device that isn't in the cloud will be permanently deleted along with everything else on it."}{' '}
+        This can't be undone.
+      </Alert>
     );
     footer = (
       <>
-        <button type="button" className="btn" onClick={() => setPhase({ kind: 'problem', problem })}>
+        <button type="button" className="btn btn-lg" onClick={() => setPhase({ kind: 'problem', problem })}>
           Back
         </button>
-        <button type="button" className="btn btn-danger" onClick={() => void run(true)}>
-          Delete unsaved changes and sign out
+        <button type="button" className="btn btn-danger btn-lg" onClick={() => void run(true)}>
+          Delete and sign out
         </button>
       </>
     );
   } else {
     body = (
-      <div className="alert alert-error" role="alert">
-        {phase.message}
-      </div>
+      <Alert kind="error" role="alert">{phase.message}</Alert>
     );
     footer = (
       <>
-        <button type="button" className="btn" onClick={cancel}>
+        <button type="button" className="btn btn-lg" onClick={cancel}>
           Close
         </button>
-        <button type="button" className="btn btn-primary" onClick={() => void run(phase.wiping)}>
+        <button type="button" className="btn btn-primary btn-lg" onClick={() => void run(phase.wiping)}>
           Try again
         </button>
       </>
@@ -269,8 +264,8 @@ export function SignOutDialog({ user, sync, applyPendingTakes, locked = false, o
   }
 
   return (
-    <Modal title="Sign out" onClose={cancel} maxWidth={480} footer={footer}>
-      <div style={{ display: 'grid', gap: 14 }}>{body}</div>
+    <Modal title="Sign out" onClose={cancel} footer={footer}>
+      {body}
     </Modal>
   );
 }
