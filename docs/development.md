@@ -1,6 +1,6 @@
 # Dosely: developer notes
 
-Running, deploying and the technical details of sync, encryption and reminders. The user-facing overview is in the [README](../README.md).
+Technical details that used to live in the README: running, deploying, and how sync, encryption and reminders work. The overview for people who use the app is in the [README](../README.md), and the working rules for this repo are in [AGENTS.md](../AGENTS.md).
 
 ## Running it
 
