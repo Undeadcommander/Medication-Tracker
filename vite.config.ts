@@ -61,7 +61,8 @@ function instantStartupPlugin(): Plugin {
     generateBundle(_options, bundle) {
       const htmlAsset = bundle['index.html'];
       if (htmlAsset && htmlAsset.type === 'asset' && typeof htmlAsset.source === 'string') {
-        let html = htmlAsset.source;
+        // Strip developer HTML comments so production index.html doesn't ship them.
+        let html = htmlAsset.source.replace(/<!--[\s\S]*?-->\s*/g, '');
         // Find and inline the entry CSS stylesheet(s) referenced in index.html.
         const linkRe = /<link\s+rel="stylesheet"[^>]*href="([^"]*assets\/index-[^"]+\.css)"[^>]*>\s*/g;
         const inlinedFiles: string[] = [];

@@ -69,9 +69,9 @@ describe('bottom tab bar layout on iOS standalone web apps', () => {
     expect(baseRule).toBeDefined();
     expect(baseRule).toMatch(/position:\s*fixed\s*;/);
     expect(baseRule).not.toMatch(/position:\s*sticky\s*;/);
-    expect(baseRule).toMatch(/bottom:\s*0\s*;/);
-    expect(baseRule).toMatch(/left:\s*0\s*;/);
-    expect(baseRule).toMatch(/right:\s*0\s*;/);
+    const hasInset = /inset:\s*auto\s+0\s+0(?:\s+0)?\s*;/.test(baseRule!);
+    const hasEdges = /bottom:\s*0\s*;/.test(baseRule!) && /left:\s*0\s*;/.test(baseRule!) && /right:\s*0\s*;/.test(baseRule!);
+    expect(hasInset || hasEdges).toBe(true);
     expect(baseRule).toMatch(/z-index:\s*15\s*;/);
     expect(baseRule).toMatch(/padding:[^;]*env\(safe-area-inset-bottom\)/);
   });
@@ -83,20 +83,17 @@ describe('bottom tab bar layout on iOS standalone web apps', () => {
   });
 
   it('reserves sufficient content bottom padding and focus scroll-padding below 1040px at 100% and 200% text size', () => {
-    const varDecl = ruleBodies(narrowAppCss, '.app:has(> .tabbar)')
-      .join('\n')
-      .match(/--tabbar-clearance:\s*([^;]+);/);
+    const htmlRule = ruleBodies(narrowAppCss, 'html').join('\n');
+    const varDecl = htmlRule.match(/--bar-clear:\s*([^;]+);/);
     expect(varDecl).not.toBeNull();
     const clearanceExpr = varDecl![1]!.trim();
 
     const contentRule = ruleBodies(narrowAppCss, '.app:has(> .tabbar) .content').join('\n');
-    expect(contentRule).toMatch(/padding-bottom:\s*var\(--tabbar-clearance\)\s*;/);
+    expect(contentRule).toMatch(/padding-bottom:\s*var\(--bar-clear\)\s*;/);
 
-    const scrollPadDecl = ruleBodies(narrowAppCss, 'html')
-      .join('\n')
-      .match(/scroll-padding-bottom:\s*([^;]+);/);
+    const scrollPadDecl = htmlRule.match(/scroll-padding-bottom:\s*([^;]+);/);
     expect(scrollPadDecl).not.toBeNull();
-    const scrollPadExpr = scrollPadDecl![1]!.trim();
+    const scrollPadVal = scrollPadDecl![1]!.trim();
 
     for (const [remPx, safeBottomPx] of [
       [16, 0],
@@ -106,7 +103,7 @@ describe('bottom tab bar layout on iOS standalone web apps', () => {
     ] as const) {
       const barH = tabbarHeight(remPx, safeBottomPx);
       const clearance = evalClearancePx(clearanceExpr, remPx, safeBottomPx);
-      const scrollPad = evalClearancePx(scrollPadExpr, remPx, safeBottomPx);
+      const scrollPad = scrollPadVal === 'var(--bar-clear)' ? clearance : evalClearancePx(scrollPadVal, remPx, safeBottomPx);
 
       // Content keeps at least 20px breathing room above the fixed bar.
       expect(clearance).toBeGreaterThanOrEqual(barH + 20);
@@ -124,7 +121,7 @@ describe('bottom tab bar layout on iOS standalone web apps', () => {
     expect(spacerRule).toMatch(/content:\s*['"]['"]\s*;/);
     expect(spacerRule).toMatch(/position:\s*absolute\s*;/);
     expect(spacerRule).toMatch(/top:\s*(?:100%|calc\(100%\s*\+\s*1px\))\s*;/);
-    expect(spacerRule).toMatch(/height:\s*var\(--tabbar-clearance\)\s*;/);
+    expect(spacerRule).toMatch(/height:\s*var\(--bar-clear\)\s*;/);
     expect(spacerRule).toMatch(/pointer-events:\s*none\s*;/);
   });
 });

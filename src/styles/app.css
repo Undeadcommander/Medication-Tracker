@@ -278,9 +278,10 @@
 
 /* One at a time, chosen from the bar at the bottom. */
 @media (max-width: 1039.98px) {
-  .app:has(> .tabbar) {
+  html {
     /* Fixed bottom bar height (max(75px, 50px + 1rem) + safe area) plus 20px breathing room. */
-    --tabbar-clearance: calc(max(95px, 70px + 1rem) + env(safe-area-inset-bottom));
+    --bar-clear: calc(max(95px, 70px + 1rem) + env(safe-area-inset-bottom));
+    scroll-padding-bottom: var(--bar-clear);
   }
   .topbar .add-med,
   .is-wide-only {
@@ -292,7 +293,7 @@
     padding-bottom: 20px;
   }
   .app:has(> .tabbar) .content {
-    padding-bottom: var(--tabbar-clearance);
+    padding-bottom: var(--bar-clear);
   }
   .is-open .hello,
   .is-open .alerts {
@@ -312,9 +313,7 @@
    apps detach sticky bottom bars and drag them into the middle of the screen while scrolling. */
 .tabbar {
   position: fixed;
-  right: 0;
-  bottom: 0;
-  left: 0;
+  inset: auto 0 0;
   z-index: 15;
   padding: 6px max(12px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
   background: var(--surface);
@@ -1225,11 +1224,6 @@
 /* Tab navigation and the sticky desktop header should never hide the focused control. */
 html {
   scroll-padding-top: calc(76px + env(safe-area-inset-top));
-}
-@media (max-width: 1039.98px) {
-  html {
-    scroll-padding-bottom: calc(max(90px, 65px + 1rem) + env(safe-area-inset-bottom));
-  }
 }
 @media (max-width: 560px) {
   html {

@@ -462,7 +462,7 @@
     top: calc(100% + 1px);
     left: 0;
     width: 1px;
-    height: var(--tabbar-clearance);
+    height: var(--bar-clear);
     pointer-events: none;
   }
 }
