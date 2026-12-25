@@ -144,12 +144,20 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
           setActive((i) => (i <= 0 ? items.length - 1 : i - 1));
         }
         break;
-      case 'Enter':
-        if (open && active >= 0 && items[active]) {
-          e.preventDefault();
-          selectSuggestion(items[active]);
+      case 'Enter': {
+        if (e.nativeEvent.isComposing) return;
+        // Enter belongs to the name field, even while suggestions are loading.
+        e.preventDefault();
+        if (!open || !items.length) break;
+        const exact = items.filter((item) => norm(item.name) === norm(value));
+        // Don't silently choose a route when several share the same name.
+        if (active < 0 && exact.length > 1) {
+          setActive(items.indexOf(exact[0]));
+          break;
         }
+        selectSuggestion(items[active] ?? exact[0] ?? items[0]);
         break;
+      }
       case 'Escape':
         if (open) {
           // Close the list only; don't let an enclosing dialog treat this as "close".

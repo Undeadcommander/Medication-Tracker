@@ -68,6 +68,63 @@ function hasUsefulInfo(info: DrugInfo): boolean {
 
 const norm = (s: string | undefined) => (s ?? '').trim().toLowerCase();
 
+function DrugDescription({ info, name }: { info: DrugInfo; name: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [expandable, setExpandable] = useState(false);
+  const generic = info.genericName && norm(info.genericName) !== norm(name) ? `${info.genericName}. ` : '';
+  const summary = info.purpose || info.indications || info.drugClasses[0] || 'Recognized medication';
+  // The summary may already end mid-sentence. Prefer the longer label when it continues it.
+  const uses = info.indications;
+  const full = uses && !uses.startsWith(summary.replace(/…$/, '')) ? `${summary} Uses: ${uses}` : uses || summary;
+  const dailyMed = full.endsWith('…') && info.sources.find((source) => source.label === 'DailyMed');
+  const description = useRef<HTMLSpanElement>(null);
+
+  function toggleDescription() {
+    const box = description.current;
+    const label = box?.querySelector('.lookup-full');
+    if (expanded && box && label) {
+      // A reversed transition takes only the fraction already opened.
+      const progress = getComputedStyle(label).getPropertyValue('--lookup-opacity');
+      box.style.setProperty('--close-fraction', progress);
+    }
+    setExpanded(!expanded);
+  }
+
+  useEffect(() => {
+    const box = description.current;
+    const label = box?.querySelector('.lookup-full');
+    if (!box || !label) return;
+    const observer = new ResizeObserver(([{ contentRect }]) => {
+      const hasMore = contentRect.height > 2 * parseFloat(getComputedStyle(label).lineHeight) + 0.5;
+      box.style.setProperty('--full-height', `${contentRect.height}px`);
+      setExpandable(hasMore);
+      if (!hasMore) setExpanded(false);
+    });
+    observer.observe(label);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <p className="lookup is-found" aria-live="polite">
+      <Icon name="check" size={18} weight={2.5} />
+      <span ref={description} className={expanded ? 'lookup-description is-expanded' : 'lookup-description'}>
+        {expandable && <span className="lookup-preview clamp">{generic}{full}</span>}
+        <span className="lookup-full">
+          {generic}{full}
+          {dailyMed && (
+            <> <a href={dailyMed.url} target="_blank" rel="noopener noreferrer">View on DailyMed</a></>
+          )}
+        </span>
+      </span>
+      {expandable && (
+        <button type="button" aria-label="Medication description" aria-expanded={expanded} onClick={toggleDescription}>
+          <Icon name="down" size={22} weight={2.5} />
+        </button>
+      )}
+    </p>
+  );
+}
+
 /** What the user can fill in, to tell whether anything was. */
 const filledIn = (m: Medication) =>
   JSON.stringify(
@@ -303,8 +360,6 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
   // Without a database entry to fill it in, the form is asked for up front.
   const unknown = lookup === 'none' || lookup === 'failed' || (lookup === 'idle' && Boolean(initial) && !info);
   const forms = med.form && !FORMS.some((f) => norm(f) === norm(med.form)) ? [med.form, ...FORMS] : FORMS;
-  const what = info && (info.purpose ?? info.drugClasses[0] ?? 'Recognized medication');
-  const generic = info?.genericName && norm(info.genericName) !== norm(med.name) ? `${info.genericName}. ` : '';
 
   const formField = (
     <div className="field">
@@ -356,25 +411,21 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
               if (norm(name) !== lookupFor.current) runLookup(name);
             }}
           />
-          <p className={`lookup${lookup === 'found' ? ' is-found' : ''}`} aria-live="polite">
-            {lookup === 'loading' ? (
-              'Looking it up…'
-            ) : lookup === 'found' && what ? (
-              <>
-                <Icon name="check" size={18} weight={2.5} />
-                <span className="clamp">
-                  {generic}
-                  {what}
-                </span>
-              </>
-            ) : lookup === 'none' ? (
-              'Not in the drug databases. You can still add it with your own details.'
-            ) : lookup === 'failed' ? (
-              "Couldn't reach the drug databases. You can still add it with your own details."
-            ) : (
-              !initial && norm(med.name).length < 3 && 'Start typing and Dosely fills in the strengths.'
-            )}
-          </p>
+          {lookup === 'found' && info ? (
+            <DrugDescription key={norm(med.name)} info={info} name={med.name} />
+          ) : (
+            <p className="lookup" aria-live="polite">
+              {lookup === 'loading' ? (
+                'Looking it up…'
+              ) : lookup === 'none' ? (
+                'Not in the drug databases. You can still add it with your own details.'
+              ) : lookup === 'failed' ? (
+                "Couldn't reach the drug databases. You can still add it with your own details."
+              ) : (
+                !initial && norm(med.name).length < 3 && 'Start typing and Dosely fills in the strengths.'
+              )}
+            </p>
+          )}
         </div>
 
         <div className={unknown ? 'form-grid form-grid-wide' : undefined}>

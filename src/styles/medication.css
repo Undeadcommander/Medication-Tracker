@@ -68,6 +68,7 @@
   color: var(--text-muted);
   transition: transform 0.2s;
 }
+.lookup button[aria-expanded='true'] > .icon,
 .form-row[aria-expanded='true'] > .icon,
 .about[open] summary .icon {
   transform: rotate(180deg);
@@ -165,6 +166,60 @@
 .lookup.is-found {
   color: var(--primary);
   font-weight: 600;
+}
+@property --lookup-opacity {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+.lookup-description {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  max-height: 2lh;
+  transition: max-height 0.25s linear;
+}
+/* Keep the text width stable when the toggle appears or disappears. */
+.lookup-description:only-of-type:last-child {
+  margin-right: 50px;
+}
+.lookup-description.is-expanded {
+  max-height: var(--full-height);
+}
+.lookup-full {
+  display: block;
+  /* Keep the first two lines solid while the newly revealed lines fade. */
+  mask-image: linear-gradient(#000 2lh, rgb(0 0 0 / var(--lookup-opacity)) 2lh);
+  transition: --lookup-opacity 0.25s linear;
+}
+.is-expanded > .lookup-full {
+  --lookup-opacity: 1;
+}
+.lookup-preview {
+  position: absolute;
+  inset: 0 0 auto;
+}
+.lookup-description:not(.is-expanded) > span {
+  transition: visibility calc(0.25s * var(--close-fraction, 1)) step-end, --lookup-opacity 0.25s linear;
+}
+.lookup-description:not(.is-expanded) .lookup-preview + .lookup-full,
+.lookup-description.is-expanded .lookup-preview {
+  visibility: hidden;
+}
+.lookup button > .icon {
+  transition: transform 0.25s linear;
+}
+.lookup button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  align-self: flex-start;
+  height: 44px;
+  margin: -6px 0 -6px auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 .opener,
 .opener-text {

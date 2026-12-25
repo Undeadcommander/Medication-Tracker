@@ -58,6 +58,14 @@ describe('earliest end date', () => {
 });
 
 describe('MedForm form field', () => {
+  it('keeps the full label for wrapping instead of cutting off the summary', () => {
+    const indications = 'Lowers blood pressure. ' + 'Additional label details. '.repeat(6);
+    const drugInfo = { brandNames: [], drugClasses: [], sources: [], purpose: 'Lowers blood…', indications, fetchedAt: saved.createdAt };
+    const html = show({ ...saved, drugInfo });
+    expect(html).toContain(indications);
+    expect(html).not.toContain('Lowers blood…');
+  });
+
   it('asks for the form up front only when the databases do not know the medication', () => {
     const known = show({ ...saved, drugInfo: { brandNames: [], drugClasses: [], sources: [], purpose: 'Lowers blood pressure', fetchedAt: saved.createdAt } });
     expect(known).toContain('Lowers blood pressure');

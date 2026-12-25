@@ -74,6 +74,8 @@ import { deleteAccount, signOutAndClear, type DeleteResult } from '../lib/accoun
 import { DeleteAccountDialog } from './DeleteAccountDialog';
 import { ExportImportDialog } from './ExportImportDialog';
 import { MedForm } from './MedForm';
+import { MedicationNameInput } from './MedicationNameInput';
+import * as lookup from '../lib/drugLookup';
 import { NotificationSettings } from './NotificationSettings';
 import { SyncEncryptionDialog } from './SyncEncryptionDialog';
 import { SignOutDialog } from './SignOutDialog';
@@ -104,6 +106,10 @@ beforeEach(() => {
   vi.stubGlobal('HTMLIFrameElement', function () {});
   vi.stubGlobal('Element', function () {});
   vi.stubGlobal('Node', function () {});
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    disconnect() {}
+  });
 });
 
 afterEach(async () => {
@@ -700,6 +706,46 @@ describe('dialogs loaded on demand', () => {
     expect(fakeDoc.body.textContent).toContain("Couldn't load");
     expect(buttons('Try again')).toHaveLength(1);
     expect(buttons('Close')).toHaveLength(0);
+  });
+});
+
+describe('Enter in the medication name field', () => {
+  it.each(['nurt', 'lisinopril', 'custom'])('keeps the form open for %s', async (value) => {
+    vi.useFakeTimers();
+    const matches = value === 'nurt' ? [{ name: 'NURTEC', strengths: [] }]
+      : value === 'custom' ? []
+      : ['Oral Pill', 'Oral Liquid'].map((route) => ({ name: 'Lisinopril', route, strengths: [] }));
+    const search = vi.spyOn(lookup, 'searchDrugs').mockResolvedValue(matches);
+    const spell = vi.spyOn(lookup, 'suggestSpellings').mockResolvedValue([]);
+    try {
+      const onChange = vi.fn();
+      const onPick = vi.fn();
+      root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+      await act(async () => root!.render(<MedicationNameInput {...{ value, onChange, onPick }} />));
+      const input = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT')[0]!;
+      input.focus();
+      const enter = async () => {
+        const preventDefault = vi.fn();
+        await act(async () => reactProps(input).onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault }));
+        expect(preventDefault).toHaveBeenCalled();
+      };
+      await act(async () => reactProps(input).onChange({ target: { value } }));
+      await enter();
+      expect(onPick).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      await enter();
+      if (value === 'lisinopril') {
+        expect(onPick).not.toHaveBeenCalled();
+        expect(input.getAttribute('aria-activedescendant')).toContain('opt-0');
+        await enter();
+      }
+      expect(onPick).toHaveBeenCalledTimes(matches.length ? 1 : 0);
+      expect(onChange).toHaveBeenLastCalledWith(matches[0]?.name ?? value);
+    } finally {
+      search.mockRestore();
+      spell.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 
