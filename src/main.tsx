@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import { loadSession } from './lib/auth';
+import { firebaseUid } from './lib/firebaseUid';
 import { isAccountDeleted, isSigningOut, pendingWipes } from './lib/session';
 import { preloadLaunchData } from './lib/store';
 import './styles/tokens.css';
@@ -36,10 +37,7 @@ const LAUNCH_PRELOAD_WAIT_MS = 1200;
 const saved = loadSession();
 const canPreload =
   saved && !isSigningOut(saved.id) && !isAccountDeleted(saved.id) && !pendingWipes().includes(saved.id);
-const syncUid =
-  canPreload && saved.provider === 'google' && saved.id.startsWith('firebase:')
-    ? saved.id.slice('firebase:'.length)
-    : undefined;
+const syncUid = canPreload ? firebaseUid(saved) : undefined;
 
 const mount = () => {
   createRoot(document.getElementById('root')!).render(

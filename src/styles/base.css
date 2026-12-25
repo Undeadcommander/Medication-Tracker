@@ -155,16 +155,6 @@ a {
 .btn-wide {
   width: 100%;
 }
-.btn-link {
-  padding: 0;
-  border: 0;
-  background: none;
-  font-weight: 600;
-  text-decoration: underline;
-}
-.btn-link:disabled {
-  opacity: 0.6;
-}
 
 /* Form fields */
 .field {

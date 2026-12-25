@@ -72,7 +72,7 @@ describe('session', () => {
     release(); // the tracker unmounting meanwhile doesn't cut it short
     await ending;
     expect(finished).toBe(true);
-    finishSignOut();
+    finishSignOut('firebase:a');
     expect(isSigningOut('firebase:a')).toBe(false);
   });
 
@@ -121,7 +121,7 @@ describe('session', () => {
     await endSessionInOtherTabs('firebase:del-send', undefined, 'deleting');
     await tick();
     expect(other.got).toContainEqual({ type: 'signing-out', userId: 'firebase:del-send', reason: 'deleting' });
-    finishSignOut();
+    finishSignOut('firebase:del-send');
 
     off();
     release();
@@ -188,7 +188,7 @@ describe('session', () => {
     expect(isSigningOut(inFlightId)).toBe(true);
     markAccountDeleted(inFlightId);
     expect(unfinishedDeletions()).not.toContain(inFlightId);
-    finishSignOut();
+    finishSignOut(inFlightId);
     expect(unfinishedDeletions()).toContain(inFlightId);
   });
 
@@ -243,7 +243,7 @@ describe('session', () => {
   it('finishSignOut does not remove a signing-out marker written by another tab', () => {
     store.set('medtracker.signingOut', JSON.stringify({ userId: 'x', at: Date.now(), tab: 'other-tab' }));
 
-    finishSignOut();
+    finishSignOut('x');
 
     expect(isSigningOut('x')).toBe(true);
     expect(store.get('medtracker.signingOut')).toBeDefined();
@@ -277,7 +277,8 @@ describe('session', () => {
       finishSignOut('firebase:y');
       expect(isSigningOut('firebase:y')).toBe(false);
     } finally {
-      finishSignOut();
+      finishSignOut('guest');
+      finishSignOut('firebase:y');
     }
   });
 
@@ -301,7 +302,7 @@ describe('session', () => {
       expect(isSigningOut(legacyId)).toBe(true);
       expect(JSON.parse(store.get('medtracker.signingOut')!).tab).toBe('old-tab');
     } finally {
-      finishSignOut();
+      finishSignOut('guest');
       vi.stubGlobal('navigator', origNavigator);
     }
   });
@@ -334,7 +335,8 @@ describe('session', () => {
       finishSignOut(b);
       expect(isSigningOut(b)).toBe(false);
     } finally {
-      finishSignOut();
+      finishSignOut('guest');
+      finishSignOut('firebase:hb-b');
       vi.stubGlobal('navigator', origNavigator);
       vi.useRealTimers();
     }
@@ -360,7 +362,7 @@ describe('session', () => {
       expect(store.get(`medtracker.signingOut.${id}`)).toBeUndefined();
       expect(isSigningOut(id)).toBe(false);
     } finally {
-      finishSignOut();
+      finishSignOut('firebase:nolocks-uncontested');
       vi.stubGlobal('navigator', origNavigator);
     }
   });
@@ -384,7 +386,7 @@ describe('session', () => {
       expect(isSigningOut(id)).toBe(true);
     } finally {
       onSetItem = null;
-      finishSignOut();
+      finishSignOut('firebase:nolocks-race');
       vi.stubGlobal('navigator', origNavigator);
     }
   });
@@ -407,7 +409,7 @@ describe('session', () => {
       expect(JSON.parse(store.get(key)!).tab).toBe('other-tab');
     } finally {
       onSetItem = null;
-      finishSignOut();
+      finishSignOut('firebase:nolocks-preexisting');
       vi.stubGlobal('navigator', origNavigator);
     }
   });
@@ -463,7 +465,7 @@ describe('session', () => {
       expect(JSON.parse(store.get('medtracker.signingOut')!).tab).toBe('old-tab');
     } finally {
       onSetItem = null;
-      finishSignOut();
+      finishSignOut('firebase:nolocks-legacy-race');
       vi.stubGlobal('navigator', origNavigator);
     }
   });
@@ -502,7 +504,8 @@ describe('session', () => {
       finishSignOut(idB);
     } finally {
       onSetItem = null;
-      finishSignOut();
+      finishSignOut('firebase:nolocks-legacy-other');
+      finishSignOut('firebase:nolocks-legacy-stale');
       vi.stubGlobal('navigator', origNavigator);
     }
   });

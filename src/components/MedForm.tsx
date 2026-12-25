@@ -264,7 +264,6 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
           <ScheduleEditor
             value={med.schedule}
             savedStartDate={initial.schedule.startDate}
-            lockStartDate
             restart={restart}
             onRestartChange={(r) => {
               touched.current = true;
@@ -334,7 +333,14 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
             value={med.name}
             autoFocus={!initial && !draft}
             onChange={(text) => {
-              if (norm(text) !== lookupFor.current) {
+              const key = norm(text);
+              if (initial?.drugInfo && key === norm(initial.name)) {
+                // Restored the original medication name: keep its saved drug information.
+                abortRef.current?.abort();
+                lookupFor.current = key;
+                update((m) => ({ ...m, name: text, drugInfo: initial.drugInfo }));
+                setLookup('found');
+              } else if (key !== lookupFor.current) {
                 // The name no longer matches the looked-up drug: drop its info and any lookup in flight.
                 abortRef.current?.abort();
                 lookupFor.current = '';
@@ -344,10 +350,9 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
                 set('name', text);
               }
             }}
-            onPick={({ name, strengths, typed }) => {
+            onPick={({ name, strengths }) => {
               setOffered({ name: norm(name), choices: strengthChoices(strengths) });
               setOther(false);
-              if (!typed) set('name', name);
               if (norm(name) !== lookupFor.current) runLookup(name);
             }}
           />

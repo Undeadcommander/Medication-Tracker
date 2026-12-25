@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { signOutAndClear, type SignOutProblem } from '../lib/account';
 import type { User } from '../lib/auth';
-import type { SyncHandle } from '../lib/sync';
+import { plural, type SyncHandle } from '../lib/sync';
 import { Alert } from './Icon';
 import { Modal } from './Modal';
 
@@ -29,8 +29,6 @@ type Phase =
   | { kind: 'device' }
   /** Failed; `wiping`: while removing this device's data (after the cloud was brought up to date, or the user agreed). */
   | { kind: 'error'; message: string; wiping: boolean };
-
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 const REASON_TEXT: Record<SignOutProblem['reason'], string> = {
   offline: "You're offline, so your latest changes can't be saved to the cloud.",

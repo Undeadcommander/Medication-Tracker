@@ -268,11 +268,6 @@ function dayDoses(p: Prepared, n: number): number[] {
   return doses;
 }
 
-/** Does this schedule have doses on the given local day? */
-export function isDueOn(s: Schedule, day: Date): boolean {
-  return dayDoses(prepare(s), dayNumber(day)).length > 0;
-}
-
 /** All dose occurrences with from <= t < to, ascending. */
 export function occurrencesBetween(s: Schedule, from: Date, to: Date): Date[] {
   const out: Date[] = [];
@@ -295,7 +290,7 @@ export function occurrencesOn(s: Schedule, day: Date): Date[] {
   return dayDoses(prepare(s), dayNumber(day)).map((ms) => new Date(ms));
 }
 
-/** Next occurrence strictly after `after`, searching up to ~1 year ahead. */
+/** Next occurrence strictly after `after`, searching up to 430 days ahead (covers 60-week rules). */
 export function nextOccurrence(s: Schedule, after: Date = new Date()): Date | null {
   const from = new Date(after.getTime() + 1);
   const p = prepare(s);
@@ -304,7 +299,7 @@ export function nextOccurrence(s: Schedule, after: Date = new Date()): Date | nu
   // Walk day by day and stop at the first hit, instead of building a year of occurrences
   // (this runs for every medication tile on every 30s tick, up to 64 times per tile).
   const fromMs = from.getTime();
-  for (let n = first; n <= first + 370; n++) {
+  for (let n = first; n <= first + 430; n++) {
     for (const ms of dayDoses(p, n)) if (ms >= fromMs) return new Date(ms);
   }
   return null;
@@ -321,28 +316,18 @@ export function formatTime12(hhmm: string): string {
 export function describeSchedule(s: Schedule): string {
   const times = effectiveTimes(s).map(formatTime12).join(', ');
   let base: string;
-  switch (s.preset) {
-    case 'daily':
-      base = 'Every day';
-      break;
-    case 'twice_daily':
-      base = 'Twice a day';
-      break;
-    case 'every_other_day':
-      base = 'Every other day';
-      break;
-    case 'custom': {
-      const n = Math.max(1, Math.floor(s.interval ?? 1));
-      if ((s.unit ?? 'day') === 'day') {
-        base = n === 1 ? 'Every day' : `Every ${n} days`;
-      } else {
-        const days = (s.weekdays?.length ? [...s.weekdays].sort() : [fromDateKey(s.rhythmStart ?? s.startDate).getDay()])
-          .map((d) => WEEKDAY_SHORT[d])
-          .join(', ');
-        const every = n === 1 ? 'Every week' : `Every ${n} weeks`;
-        base = days.split(', ').length === 7 && n === 1 ? 'Every day' : `${every} on ${days}`;
-      }
-      break;
+  if (s.preset !== 'custom') {
+    base = PRESET_LABELS[s.preset];
+  } else {
+    const n = Math.max(1, Math.floor(s.interval ?? 1));
+    if ((s.unit ?? 'day') === 'day') {
+      base = n === 1 ? 'Every day' : `Every ${n} days`;
+    } else {
+      const days = (s.weekdays?.length ? [...s.weekdays].sort() : [fromDateKey(s.rhythmStart ?? s.startDate).getDay()])
+        .map((d) => WEEKDAY_SHORT[d])
+        .join(', ');
+      const every = n === 1 ? 'Every week' : `Every ${n} weeks`;
+      base = days.split(', ').length === 7 && n === 1 ? 'Every day' : `${every} on ${days}`;
     }
   }
   return `${base} at ${times}`;

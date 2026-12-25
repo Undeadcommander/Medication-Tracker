@@ -149,22 +149,16 @@ describe('localDb encrypted copies', () => {
     expect(await db.loadSealed(USER_ID, KEY_ID)).toBeUndefined();
   });
 
-  it('deleteAccount keeps the encrypted copy only when asked to', async () => {
+  it('deleteAccount keeps the encrypted copy and sealed mark only when asked to', async () => {
     await db.storeSealed(USER_ID, KEY_ID, { v: 1 }, data([]));
+    expect(await db.isSealed(USER_ID)).toBe(true);
     await oldTabWrite([med('a')]);
     await db.deleteAccount(USER_ID, { keepSealed: true });
     expect(ids(await db.loadAccount(USER_ID))).toEqual({ meds: [], logs: [] });
     expect(await db.loadSealed(USER_ID, KEY_ID)).toEqual({ v: 1 });
+    expect(await db.isSealed(USER_ID)).toBe(true);
     await db.deleteAccount(USER_ID);
     expect(await db.loadSealed(USER_ID, KEY_ID)).toBeUndefined();
-  });
-
-  it('deleteAccount removes the sealed mark unless keepSealed is set', async () => {
-    await db.storeSealed(USER_ID, KEY_ID, { v: 1 }, data([]));
-    expect(await db.isSealed(USER_ID)).toBe(true);
-    await db.deleteAccount(USER_ID, { keepSealed: true });
-    expect(await db.isSealed(USER_ID)).toBe(true);
-    await db.deleteAccount(USER_ID);
     expect(await db.isSealed(USER_ID)).toBe(false);
   });
 });

@@ -32,12 +32,7 @@ function regroup(prev: { logs: DoseLog[]; byMed: Map<string, DoseLog[]> }, logs:
   const { removed, added } = changedMiddle(prev.logs, logs);
   if (removed.length + added.length > 5000) return null;
   const gone = new Set(removed);
-  const addedBy = new Map<string, DoseLog[]>();
-  for (const l of added) {
-    const list = addedBy.get(l.medId);
-    if (list) list.push(l);
-    else addedBy.set(l.medId, [l]);
-  }
+  const addedBy = groupAll(added);
   const touched = new Set([...removed.map((l) => l.medId), ...addedBy.keys()]);
   const m = new Map(prev.byMed);
   for (const medId of touched) {

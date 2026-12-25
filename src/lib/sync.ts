@@ -71,6 +71,28 @@ import { encryptionMarker } from './encryptionMarker';
 
 export { encryptionMarker };
 
+/** Accounts whose last writeQueue() failed (storage full): keep durable placeholders intact. */
+const unsavedQueueUids = new Set<string>();
+
+/** Remove unowned placeholder entries written before sync.ts loaded once handle.push owns them. */
+export function dropEarlyQueued(uid: string, ids: readonly string[]): void {
+  if (!ids.length || unsavedQueueUids.has(uid)) return;
+  const key = queueKey(uid);
+  const drop = new Set(ids);
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const next = parsed.filter((e) => !e || typeof e !== 'object' || !drop.has((e as { id?: string }).id ?? ''));
+    if (next.length === parsed.length) return;
+    if (next.length) localStorage.setItem(key, JSON.stringify(next));
+    else localStorage.removeItem(key);
+  } catch {
+    /* ignore */
+  }
+}
+
 export type SyncState = 'connecting' | 'synced' | 'saving' | 'offline' | 'error' | 'locked' | 'setup';
 /** checking: waiting for the account's encryption settings; needs-setup: encryption never set up. */
 export type LockState = 'checking' | 'needs-setup' | 'locked' | 'unlocked';
@@ -547,7 +569,7 @@ export function describeKeyError(e: unknown): string {
   return 'Something went wrong. Please try again.';
 }
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 /** Resolves after `ms`, or as soon as `signal` aborts. */
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve) => {
@@ -783,7 +805,9 @@ export function startSync(opts: {
         localStorage.removeItem(QUEUE_KEY);
         queueRaw = null;
       }
+      unsavedQueueUids.delete(uid);
     } catch {
+      unsavedQueueUids.add(uid);
       queueRaw = UNSAVED; // storage full: kept in memory; Firestore's own offline queue still has flushed writes
     }
   };

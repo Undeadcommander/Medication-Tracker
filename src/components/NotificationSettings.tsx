@@ -55,7 +55,8 @@ export function NotificationSettings({ enabledMedCount, lastSync, onStateChange,
     run(async () => {
       const s = await enablePush();
       if (s === 'denied') throw new Error('Permission was denied.');
-      setMessage({ kind: 'success', text: s === 'subscribed' ? 'Push notifications enabled.' : 'Notifications enabled (local mode).' });
+      if (s === 'subscribed') setMessage({ kind: 'success', text: 'Push notifications enabled.' });
+      else if (s === 'granted') setMessage({ kind: 'success', text: 'Notifications enabled (local mode).' });
     });
 
   const disable = () =>

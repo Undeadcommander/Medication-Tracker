@@ -77,7 +77,6 @@ interface StoredReminder extends PushReminder {
 interface DeviceRecord {
   subscription: StoredSubscription;
   reminders: StoredReminder[];
-  updatedAt: number;
 }
 
 // ---------- VAPID ----------
@@ -118,7 +117,6 @@ function loadDb(): void {
       devices.set(id, {
         subscription: rec.subscription,
         reminders: Array.isArray(rec.reminders) ? rec.reminders : [],
-        updatedAt: Number(rec.updatedAt) || Date.now(),
       });
     }
     console.log(`[push] Loaded ${devices.size} device(s).`);
@@ -275,23 +273,19 @@ function payloadFor(deviceId: string, r: StoredReminder) {
     return {
       ...text,
       tag,
-      data: { medId: r.medId, scheduledFor: new Date(origAt).toISOString(), reminderId: tag, deviceId, reminder },
+      data: { medId: r.medId, scheduledFor: new Date(origAt).toISOString(), deviceId, reminder },
     };
   }
-  const count = r.doses.length;
-  const text = reminderText(count);
+  const text = reminderText(r.doses.length);
   const anchor = r.doses[0];
   const reminder: PushReminder = { id: tag, medId: anchor.medId, at: anchor.at, ...text, doses: r.doses };
   return {
     ...text,
     tag,
-    count,
     data: {
       medId: anchor.medId,
       scheduledFor: new Date(anchor.at).toISOString(),
-      reminderId: tag,
       deviceId,
-      count,
       reminder,
     },
   };
@@ -306,7 +300,7 @@ type SendResult = 'ok' | 'gone' | 'error';
 
 async function pushTo(deviceId: string, rec: DeviceRecord, payload: unknown): Promise<SendResult> {
   try {
-    await webpush.sendNotification(rec.subscription, JSON.stringify(payload), { TTL: 3600, urgency: 'high' });
+    await webpush.sendNotification(rec.subscription, JSON.stringify(payload), { TTL: 3600, urgency: 'high', timeout: 6000 });
     return 'ok';
   } catch (err) {
     const status = (err as { statusCode?: number }).statusCode;
@@ -352,6 +346,7 @@ async function tick(): Promise<void> {
 
       const fresh = due.filter((r) => now - r.at <= STALE_MS);
       const finished = new Set<string>(due.filter((r) => now - r.at > STALE_MS).map((r) => r.id)); // stale: drop
+      const delivered = new Set<string>();
       let gone = false;
 
       for (const r of fresh) {
@@ -360,7 +355,10 @@ async function tick(): Promise<void> {
           finished.add(r.id);
           // The device may have unsubscribed while we were awaiting the push service.
           if (devices.get(deviceId) === rec) {
-            for (const m of membersOf(r)) markSent(deviceId, m.id);
+            for (const m of membersOf(r)) {
+              markSent(deviceId, m.id);
+              delivered.add(m.id);
+            }
           }
         } else if (result === 'gone') {
           gone = true;
@@ -375,9 +373,33 @@ async function tick(): Promise<void> {
           devices.delete(deviceId);
           recentlySent.delete(deviceId);
         }
-      } else if (finished.size) {
+      } else if (finished.size || delivered.size) {
         const current = devices.get(deviceId);
-        if (current) current.reminders = current.reminders.filter((r) => !finished.has(r.id));
+        if (current) {
+          const next: StoredReminder[] = [];
+          for (const r of current.reminders) {
+            if (finished.has(r.id)) continue;
+            if (!delivered.size || r.snoozed) {
+              next.push(r);
+              continue;
+            }
+            const left = membersOf(r).filter((m) => !delivered.has(m.id));
+            if (!left.length) continue;
+            if (left.length === membersOf(r).length) next.push(r);
+            else {
+              const first = left[0];
+              const doses = left.length >= 2 ? left.map(({ medId, at }) => ({ medId, at })) : undefined;
+              next.push({
+                id: doseId(first.medId, first.at),
+                medId: first.medId,
+                at: first.at,
+                ...reminderText(left.length),
+                ...(doses ? { doses } : {}),
+              });
+            }
+          }
+          current.reminders = next;
+        }
       }
       scheduleSave();
     }
@@ -452,7 +474,6 @@ app.post(
     devices.set(deviceId, {
       subscription,
       reminders: existing?.reminders ?? [],
-      updatedAt: Date.now(),
     });
     scheduleSave();
     res.json({ ok: true });
@@ -483,6 +504,9 @@ app.post(
         ? dismissedRaw.filter((x): x is string => typeof x === 'string').slice(0, 500)
         : [],
     );
+    const activeMedIds = Array.isArray(body.activeMedIds)
+      ? body.activeMedIds.filter((x): x is string => typeof x === 'string').slice(0, MAX_REMINDERS)
+      : null;
     const rec = getDevice(deviceId);
     const now = Date.now();
     const sent = recentlySent.get(deviceId);
@@ -514,20 +538,27 @@ app.post(
       seen.add(out.id);
       next.push(out);
     }
-    // Snoozed copies are server-side only. Keep each dose in one unless it was handled in the app
-    // (dismissed) or its medication no longer has reminders (deleted, or notifications turned off).
-    const activeMeds = new Set<string>();
+    // Snoozes are server-side only, and ordinary reminders that just became due (or are waiting for
+    // a retry) are omitted from the client's future-only list. Keep each dose in both unless it was
+    // handled in the app (dismissed), already delivered (for non-snoozes), or its medication no
+    // longer has reminders (deleted, or notifications turned off).
+    const activeMeds = new Set<string>(activeMedIds ?? []);
     for (const r of next) for (const m of membersOf(r)) activeMeds.add(m.medId);
     for (const s of rec.reminders) {
-      if (!s.snoozed || s.at <= now || seen.has(s.id)) continue;
+      const isDueOrdinary = !s.snoozed && s.at <= now;
+      if ((!s.snoozed && !isDueOrdinary) || s.at < now - STALE_MS || seen.has(s.id)) continue;
       const members = membersOf(s);
-      const keep = members.filter((m) => activeMeds.has(m.medId) && !dismissed.has(m.id));
+      const keep = members.filter(
+        (m) => activeMeds.has(m.medId) && !dismissed.has(m.id) && (Boolean(s.snoozed) || (m.at <= now && !sent?.has(m.id))),
+      );
       if (!keep.length) continue;
       if (keep.length === members.length) {
+        seen.add(s.id);
         next.push({ ...s, ...reminderText(members.length) });
-      } else {
+      } else if (s.snoozed) {
         const group = keep.length >= 2;
         const { doses: _oldDoses, ...base } = s;
+        seen.add(s.id);
         next.push({
           ...base,
           ...reminderText(keep.length),
@@ -536,11 +567,23 @@ app.post(
           origAt: keep[0].at,
           ...(group ? { doses: keep.map(({ medId, at }) => ({ medId, at })) } : {}),
         });
+      } else {
+        const first = keep[0];
+        const id = doseId(first.medId, first.at);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const doses = keep.length >= 2 ? keep.map(({ medId, at }) => ({ medId, at })) : undefined;
+        next.push({
+          id,
+          medId: first.medId,
+          at: first.at,
+          ...reminderText(keep.length),
+          ...(doses ? { doses } : {}),
+        });
       }
     }
     next.sort((a, b) => a.at - b.at);
     rec.reminders = next.slice(0, MAX_REMINDERS);
-    rec.updatedAt = now;
     scheduleSave();
     res.json({ ok: true, count: rec.reminders.length });
   }),
@@ -568,7 +611,6 @@ app.post(
       origAt: reminder.at,
     });
     rec.reminders.sort((a, b) => a.at - b.at);
-    rec.updatedAt = Date.now();
     scheduleSave();
     res.json({ ok: true, at });
   }),

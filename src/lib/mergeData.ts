@@ -158,7 +158,7 @@ function validateDrugInfo(x: unknown, path: string): DrugInfo {
   };
   const rxcui = optStr(o, 'rxcui', path, 50);
   if (rxcui !== undefined) info.rxcui = rxcui;
-  const genericName = optStr(o, 'genericName', path, 200);
+  const genericName = optStr(o, 'genericName', path, 500);
   if (genericName !== undefined) info.genericName = genericName;
   for (const key of [
     'purpose',

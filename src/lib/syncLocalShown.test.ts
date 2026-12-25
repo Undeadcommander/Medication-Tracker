@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeSchedule } from '../../shared/schedule';
 import type { AppData, DoseLog, Medication } from '../../shared/types';
-import { createKeyBundle, encryptLog, encryptMed, unlockWithPassphrase, type KeyBundle } from './syncCrypto';
+import { createKeyBundle, decryptMed, encryptLog, encryptMed, unlockWithPassphrase, type KeyBundle } from './syncCrypto';
 import { logDocId } from './syncOps';
+import { stampEdit } from './supply';
 
 const state = vi.hoisted(() => ({
   decrypted: new Map<string, Map<string, unknown>>(),
@@ -284,6 +285,149 @@ describe('Issue #10: localShown() re-applies remote snapshots dropped while loca
 
       expect(applyRemote).toHaveBeenCalled();
       expect(local.medications.map((m) => m.name)).toContain('Metformin');
+    } finally {
+      handle.stop();
+    }
+  });
+});
+
+// An open tab that has synced keeps queuing edits while offline. Uploading them then would write
+// the whole medication over one changed on another device meanwhile (Firestore sends the queued
+// write first on reconnecting), so uploads wait until the server's copy has been merged in.
+type Commit = { path: string; data: Record<string, unknown> };
+
+async function recordCommits(): Promise<Commit[]> {
+  const fs = await import('firebase/firestore');
+  const commits: Commit[] = [];
+  vi.mocked(fs.writeBatch).mockImplementation((() => {
+    const ops: Commit[] = [];
+    return {
+      set: (ref: { path: string }, data: Record<string, unknown>) => void ops.push({ path: ref.path, data }),
+      update: (ref: { path: string }, data: Record<string, unknown>) => void ops.push({ path: ref.path, data }),
+      delete: (ref: { path: string }) => void ops.push({ path: ref.path, data: {} }),
+      commit: async () => void commits.push(...ops),
+    };
+  }) as never);
+  return commits;
+}
+
+function deliver(kind: 'meds' | 'logs', fromCache: boolean, changes: unknown[] = []) {
+  const listeners = (kind === 'meds' ? state.medListeners : state.logListeners).get(UID) ?? new Set();
+  for (const l of listeners) l({ docChanges: () => changes, metadata: { fromCache, hasPendingWrites: false } });
+}
+
+describe('offline edits in an open tab wait for the server copy before uploading', () => {
+  it('keeps a field changed on another device instead of overwriting it on reconnect', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const base = sampleMed({ notes: 'old notes' });
+    await encryptedAccount([base], []);
+    await rememberKey();
+    state.storage.set(`medtracker.synced.${UID}`, '1');
+    const commits = await recordCommits();
+
+    const { startSync } = await import('./sync');
+    let local: AppData = { version: 1, medications: [base], doseLogs: [] };
+    let latest: import('./sync').SyncStatus | null = null;
+    const handle = startSync({
+      uid: UID,
+      getLocal: () => local,
+      applyRemote: (d) => {
+        local = d;
+      },
+      onStatus: (s) => {
+        latest = s;
+      },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      await until(() => latest?.cloudLoaded === true);
+      await vi.advanceTimersByTimeAsync(100);
+      await flushAsync(4);
+      commits.length = 0;
+
+      // Offline: Firestore reports its cached copy.
+      deliver('meds', true);
+      deliver('logs', true);
+      await vi.advanceTimersByTimeAsync(100);
+      await flushAsync(4);
+
+      // This device edits the notes while offline.
+      const prev = local;
+      const edited = stampEdit(base, { ...base, notes: 'take with food' }, '2026-02-01T00:00:00.000Z');
+      local = { ...prev, medications: [edited] };
+      handle.push(prev, local);
+      await vi.advanceTimersByTimeAsync(200);
+      await flushAsync(6);
+      expect(commits).toHaveLength(0);
+
+      // Another device changed the dosage meanwhile; back online, the server's copy arrives.
+      const remote = stampEdit(base, { ...base, dosage: '20 mg' }, '2026-02-02T00:00:00.000Z');
+      const env = (await encryptMed(bundle.dek, UID, remote, bundle.meta.keyId)) as unknown as Record<string, unknown>;
+      state.medDocs.get(UID)!.set('m1', env);
+      deliver('meds', false, [{ type: 'modified', doc: { id: 'm1', data: () => env } }]);
+      deliver('logs', false);
+      await vi.advanceTimersByTimeAsync(200);
+      await until(() => commits.some((c) => c.path.endsWith('meds/m1')));
+
+      const up = commits.filter((c) => c.path.endsWith('meds/m1'));
+      for (const c of up) {
+        const med = (await decryptMed(bundle.dek, UID, 'm1', c.data)) as Medication;
+        expect(med.dosage).toBe('20 mg');
+        expect(med.notes).toBe('take with food');
+      }
+      expect(local.medications[0]).toMatchObject({ dosage: '20 mg', notes: 'take with food' });
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it('holds uploads while the browser reports offline, before Firestore notices', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const base = sampleMed();
+    await encryptedAccount([base], []);
+    await rememberKey();
+    state.storage.set(`medtracker.synced.${UID}`, '1');
+    const commits = await recordCommits();
+    const nav = { onLine: true };
+    vi.stubGlobal('navigator', nav);
+    const win = new EventTarget();
+    vi.stubGlobal('window', win);
+
+    const { startSync } = await import('./sync');
+    let local: AppData = { version: 1, medications: [base], doseLogs: [] };
+    let latest: import('./sync').SyncStatus | null = null;
+    const handle = startSync({
+      uid: UID,
+      getLocal: () => local,
+      applyRemote: (d) => {
+        local = d;
+      },
+      onStatus: (s) => {
+        latest = s;
+      },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      await until(() => latest?.cloudLoaded === true);
+      await vi.advanceTimersByTimeAsync(100);
+      await flushAsync(4);
+      commits.length = 0;
+
+      nav.onLine = false;
+      const prev = local;
+      local = { ...prev, medications: [stampEdit(base, { ...base, notes: 'offline edit' }, '2026-02-01T00:00:00.000Z')] };
+      handle.push(prev, local);
+      await vi.advanceTimersByTimeAsync(200);
+      await flushAsync(6);
+      expect(commits).toHaveLength(0);
+
+      // Back online, the server's copy unchanged (Firestore never noticed): the queued edit goes up.
+      nav.onLine = true;
+      win.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(200);
+      await until(() => commits.some((c) => c.path.endsWith('meds/m1')));
+      const c = commits.find((x) => x.path.endsWith('meds/m1'))!;
+      expect(((await decryptMed(bundle.dek, UID, 'm1', c.data)) as Medication).notes).toBe('offline edit');
     } finally {
       handle.stop();
     }

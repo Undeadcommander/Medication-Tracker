@@ -263,25 +263,21 @@ const JWT_MIN_LEFT_S = 3600;
 
 /** Signs VAPID tokens, caching one per push-service origin to save CPU. */
 export class VapidSigner {
-  private key: Promise<CryptoKey> | null;
   private cache = new Map<string, { token: string; exp: number }>();
 
   /** `config.publicKey` goes into `k=` verbatim, so pass it normalised (loadVapid does). */
   constructor(
     readonly config: VapidConfig,
-    key?: CryptoKey,
-  ) {
-    this.key = key ? Promise.resolve(key) : null;
-  }
+    private readonly key: CryptoKey,
+  ) {}
 
   async authorization(endpoint: string, nowMs = Date.now()): Promise<string> {
     const aud = new URL(endpoint).origin;
     const now = Math.floor(nowMs / 1000);
     let hit = this.cache.get(aud);
     if (!hit || hit.exp - now < JWT_MIN_LEFT_S) {
-      this.key ??= importVapidPrivateKey(this.config.publicKey, this.config.privateKey);
       const exp = now + JWT_TTL_S;
-      hit = { token: await signVapidJwt(await this.key, aud, this.config.subject, exp), exp };
+      hit = { token: await signVapidJwt(this.key, aud, this.config.subject, exp), exp };
       this.cache.set(aud, hit);
     }
     return `vapid t=${hit.token}, k=${this.config.publicKey}`;
@@ -293,18 +289,11 @@ export interface PushTarget {
   keys: SubscriptionKeys;
 }
 
-export interface PushOptions {
-  ttl?: number;
-  urgency?: 'very-low' | 'low' | 'normal' | 'high';
-  timeoutMs?: number;
-}
-
 /** Builds the push-service request for one message (no network). */
 export async function buildPushRequest(
   signer: VapidSigner,
   target: PushTarget,
   payload: string,
-  opts: PushOptions = {},
 ): Promise<Request> {
   const body = await encryptPayload(target.keys, utf8(payload));
   return new Request(target.endpoint, {
@@ -313,8 +302,8 @@ export async function buildPushRequest(
       Authorization: await signer.authorization(target.endpoint),
       'Content-Encoding': 'aes128gcm',
       'Content-Type': 'application/octet-stream',
-      TTL: String(opts.ttl ?? 3600),
-      Urgency: opts.urgency ?? 'high',
+      TTL: '3600',
+      Urgency: 'high',
     },
     body,
   });
@@ -358,11 +347,10 @@ export async function sendPush(
   signer: VapidSigner,
   target: PushTarget,
   payload: string,
-  opts: PushOptions = {},
 ): Promise<{ result: SendResult; status: number; detail?: string }> {
   let req: Request;
   try {
-    req = await buildPushRequest(signer, target, payload, opts);
+    req = await buildPushRequest(signer, target, payload);
   } catch (err) {
     const detail = (err as Error).message;
     if (err instanceof SubscriptionKeyError) return { result: 'gone', status: 0, detail };
@@ -371,7 +359,7 @@ export async function sendPush(
   }
   try {
     // Never follow redirects: only the endpoint itself was checked against the allowed push services.
-    const res = await fetch(req, { redirect: 'manual', signal: AbortSignal.timeout(opts.timeoutMs ?? PUSH_TIMEOUT_MS) });
+    const res = await fetch(req, { redirect: 'manual', signal: AbortSignal.timeout(PUSH_TIMEOUT_MS) });
     const s = res.status;
     if (s >= 200 && s < 300) {
       // Drain the body so the connection is released.

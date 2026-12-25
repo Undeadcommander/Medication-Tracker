@@ -11,14 +11,10 @@ interface FakePushManager {
 interface SwHarness {
   listeners: Record<string, (event: unknown) => void>;
   showNotification: ReturnType<typeof vi.fn>;
-  openWindow: ReturnType<typeof vi.fn>;
   clientFocus: ReturnType<typeof vi.fn>;
   clientPostMessage: ReturnType<typeof vi.fn>;
-  clients: { url: string; focus: () => Promise<void>; postMessage: (msg: unknown) => void }[];
-  fetch: ReturnType<typeof vi.fn>;
   skipWaiting: ReturnType<typeof vi.fn>;
   claim: ReturnType<typeof vi.fn>;
-  pushManager?: FakePushManager;
 }
 
 function makeFakeIndexedDb(initial?: Record<string, Record<string, unknown>>) {
@@ -141,14 +137,10 @@ function loadSw(opts?: {
   return {
     listeners,
     showNotification,
-    openWindow,
     clientFocus,
     clientPostMessage,
-    clients,
-    fetch: fetchMock,
     skipWaiting,
     claim,
-    pushManager: opts?.pushManager,
   };
 }
 

@@ -71,10 +71,13 @@ export function ExportImportDialog({ data, onImport, onClose }: ExportImportDial
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [imported, setImported] = useState<ImportMode | null>(null);
 
+  /** Bumped whenever a new file is picked (or the dialog goes): a stale file read is dropped. */
+  const fileReadRun = useRef(0);
   /** Bumped whenever the file or passphrase changes (or the dialog goes): a result for an older one is dropped. */
   const decryptRun = useRef(0);
 
   const clearSecrets = useCallback(() => {
+    fileReadRun.current += 1;
     decryptRun.current += 1;
     clearPassphrase();
     setImpPass('');
@@ -112,27 +115,27 @@ export function ExportImportDialog({ data, onImport, onClose }: ExportImportDial
 
   // ---- Import -------------------------------------------------------------------------------
   const resetPreview = () => {
-    decryptRun.current += 1; // a decryption or file read under way no longer applies
+    decryptRun.current += 1; // a decryption under way no longer applies
     setImpBusy(false);
     setPreview(null);
     setConfirmReplace(false);
-    setImported(null);
   };
 
   const onPickFile = async (file: File | undefined) => {
     setImpError(null);
+    fileReadRun.current += 1;
     resetPreview();
     setVaultJson(null);
     setFileName('');
     if (!file) return;
-    const run = decryptRun.current;
+    const readRun = fileReadRun.current;
     try {
       const json = await readVaultFile(file);
-      if (run !== decryptRun.current) return; // another file (or passphrase) was chosen meanwhile
+      if (readRun !== fileReadRun.current) return; // another file was chosen meanwhile
       setVaultJson(json);
       setFileName(file.name);
     } catch (err) {
-      if (run === decryptRun.current) setImpError(describeError(err));
+      if (readRun === fileReadRun.current) setImpError(describeError(err));
     }
   };
 
@@ -158,20 +161,13 @@ export function ExportImportDialog({ data, onImport, onClose }: ExportImportDial
     if (!preview) return;
     onImport(preview, mode);
     setImported(mode);
-    setConfirmReplace(false);
     setPreview(null);
     setVaultJson(null);
     setImpPass('');
     setFileName('');
   };
 
-  const onImportClick = () => {
-    if (mode === 'replace' && !confirmReplace) {
-      setConfirmReplace(true);
-      return;
-    }
-    doImport();
-  };
+  const onImportClick = () => (mode === 'replace' ? setConfirmReplace(true) : doImport());
 
   const exportFormId = `${uid}-export-form`;
   const importFormId = `${uid}-import-form`;

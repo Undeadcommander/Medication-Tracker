@@ -220,14 +220,12 @@ export async function decryptVault(file: unknown, passphrase: string): Promise<A
     throw new VaultError('invalid-file', 'The backup file is damaged (bad salt or IV).');
   }
   const ct = fromBase64(vault.ciphertext, 'ciphertext');
-  const { ciphertext: _ignored, ...header } = vault;
-  void _ignored;
 
   const key = await deriveKey(passphrase, salt, vault.kdf.iterations);
   let plain: Bytes;
   try {
     const buf = await globalThis.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv, additionalData: headerAad(header) },
+      { name: 'AES-GCM', iv, additionalData: headerAad(vault) },
       key,
       ct,
     );
@@ -260,20 +258,23 @@ function pad(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-export function downloadVault(file: VaultFile, filename?: string): void {
-  const now = new Date();
-  const name = filename ?? `dosely-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.medvault`;
-  const blob = new Blob([JSON.stringify(file)], { type: 'application/octet-stream' });
-  const url = URL.createObjectURL(blob);
+export function downloadFile(content: string, filename: string, type = 'application/octet-stream'): void {
+  const url = URL.createObjectURL(new Blob([content], { type }));
   const a = document.createElement('a');
   a.href = url;
-  a.download = name;
+  a.download = filename;
   a.rel = 'noopener';
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+export function downloadVault(file: VaultFile): void {
+  const now = new Date();
+  const name = `dosely-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.medvault`;
+  downloadFile(JSON.stringify(file), name);
 }
 
 export async function readVaultFile(file: File): Promise<unknown> {
@@ -310,14 +311,13 @@ function randomInt(n: number): number {
 const MIN_GENERATED_WORDS = 6;
 const MIN_DISTINCT_GENERATED_WORDS = 4;
 
-export function generatePassphrase(words = 6): string {
-  const count = Math.max(1, Math.min(32, Math.floor(words)));
+export function generatePassphrase(words: 4 | 6 = 6): string {
   for (;;) {
     const out: string[] = [];
-    for (let i = 0; i < count; i++) out.push(WORDS[randomInt(WORDS.length)]!);
+    for (let i = 0; i < words; i++) out.push(WORDS[randomInt(WORDS.length)]!);
     // Words are drawn with replacement; a draw that's mostly repeats (about one in a million at six
     // words) is drawn again, so the result is always one the strength check recognises as its own.
-    if (new Set(out).size >= Math.min(count, MIN_DISTINCT_GENERATED_WORDS)) return out.join('-');
+    if (new Set(out).size >= MIN_DISTINCT_GENERATED_WORDS) return out.join('-');
   }
 }
 

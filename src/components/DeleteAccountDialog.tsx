@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { deleteAccount, type DeleteStep } from '../lib/account';
 import type { User } from '../lib/auth';
-import { describeKeyError, type SyncHandle } from '../lib/sync';
+import { describeKeyError, plural, type SyncHandle } from '../lib/sync';
 import { SyncCryptoError } from '../lib/syncCrypto';
 import { Alert } from './Icon';
 import { Modal } from './Modal';
@@ -29,8 +29,6 @@ const STEP_TEXT: Record<DeleteStep, string> = {
   device: 'Removing data from this device…',
   account: 'Deleting your sign-in account…',
 };
-
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 function describe(e: unknown): string {
   // Firestore and sync errors carry a code; auth errors are already worded for people.

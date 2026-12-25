@@ -3,8 +3,6 @@ import { MAX_GROUP_DOSES, doseId } from '../../shared/reminderText';
 import type { PushDose, PushReminder } from '../../shared/types';
 
 export const MAX_REMINDERS = 3000;
-export const MAX_TITLE = 120;
-export const MAX_BODY = 300;
 export const MAX_ENDPOINT = 2048;
 export const MAX_DISMISSED = 500;
 /** server/index.ts accepts 2 MB of JSON (3000 reminders x ~500 bytes is about 1.5 MB). */
@@ -20,8 +18,6 @@ const KEY_RE = /^[A-Za-z0-9_\-+/]+={0,2}$/;
 const MAX_KEY_CHARS = 128;
 /** Unpaired UTF-16 surrogates (not valid text; JSON.stringify escapes them to 6 bytes each). */
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
-/** Shared by every clipText call (replace() resets a global regex's lastIndex itself). */
-const LONE_SURROGATES_G = new RegExp(LONE_SURROGATE_RE.source, 'g');
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 
 export class HttpError extends Error {
@@ -104,17 +100,6 @@ export function parseSubscription(v: unknown, extraOrigins: ReadonlySet<string> 
   };
 }
 
-/**
- * Cuts `s` to at most `max` UTF-16 units without splitting a surrogate pair, after replacing
- * unpaired surrogates (so the result is always well-formed text).
- */
-export function clipText(s: string, max: number): string {
-  const clean = s.replace(LONE_SURROGATES_G, '\uFFFD');
-  if (clean.length <= max) return clean;
-  const code = clean.charCodeAt(max - 1);
-  return clean.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max);
-}
-
 function parseMedId(v: unknown): string {
   if (typeof v !== 'string' || v.length < 1 || v.length > 100 || CONTROL_RE.test(v) || LONE_SURROGATE_RE.test(v)) {
     return bad('invalid medId');
@@ -145,7 +130,9 @@ function parseDoses(v: unknown, at: number): PushDose[] | undefined {
   return doses.length >= 2 ? doses : undefined;
 }
 
-export function parseReminder(v: unknown): PushReminder {
+export type ParsedReminder = Omit<PushReminder, 'title' | 'body'>;
+
+export function parseReminder(v: unknown): ParsedReminder {
   const o = asObject(v, 'reminder');
   const { id, medId, title, body } = o;
   if (typeof id !== 'string' || !REMINDER_ID_RE.test(id) || LONE_SURROGATE_RE.test(id)) return bad('invalid reminder id');
@@ -156,7 +143,7 @@ export function parseReminder(v: unknown): PushReminder {
   const doses = parseDoses(o.doses, at);
   // Title and body are checked for compatibility but never stored or sent: notifications use the
   // server's own discreet wording (shared/reminderText.ts).
-  const r: PushReminder = { id, medId: med, at, title: clipText(title, MAX_TITLE), body: clipText(body, MAX_BODY) };
+  const r: ParsedReminder = { id, medId: med, at };
   if (doses) r.doses = doses;
   return r;
 }
@@ -188,10 +175,6 @@ export const isJsonRequest = (req: Request) =>
 
 /** Reads a JSON body with the same 2 MB cap as express.json({ limit: '2mb' }). */
 export async function readJson(req: Request, limit = MAX_BODY_BYTES): Promise<unknown> {
-  const declared = Number(req.headers.get('Content-Length'));
-  if (Number.isFinite(declared) && declared > limit) throw new HttpError(413, 'payload too large');
-  // express.json() leaves non-JSON bodies unparsed, which then fails "body must be an object".
-  if (!isJsonRequest(req)) return undefined;
   if (!req.body) return undefined;
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];

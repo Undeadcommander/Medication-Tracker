@@ -437,28 +437,13 @@ export function cancelSignOut(userId: string): void {
 
 /**
  * Signing out has finished (or stopped): tabs may follow the sign-in again. Lets go of this tab's
- * claim on it (`userId`; all of them if not given). Only this tab's markers are removed.
+ * claim on `userId`. Only this tab's markers are removed.
  */
-export function finishSignOut(userId?: string): void {
-  const ids = new Set(userId === undefined ? [...claims.keys(), ...heartbeats.keys()] : [userId]);
-  if (userId === undefined) {
-    // Also markers this tab left without a claim or heartbeat to show for them.
-    try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        const m = k && isMarkerKey(k) ? readKey(k) : null;
-        if (m && (m.tab === TAB_ID || m.tab === undefined)) ids.add(m.userId);
-      }
-    } catch {
-      /* storage unavailable */
-    }
-  }
-  for (const id of ids) {
-    releaseSignOutClaim(id);
-    clearInterval(heartbeats.get(id));
-    heartbeats.delete(id);
-    removeOwnMarker(id);
-  }
+export function finishSignOut(userId: string): void {
+  releaseSignOutClaim(userId);
+  clearInterval(heartbeats.get(userId));
+  heartbeats.delete(userId);
+  removeOwnMarker(userId);
 }
 
 // ---------- deleted accounts ----------
@@ -568,7 +553,8 @@ export function resumeAccount(userId: string): void {
 
 const UNWIPED_KEY = 'medtracker.unwipedAccounts';
 
-function readUnwiped(): string[] {
+/** Accounts signed out here whose data couldn't all be removed from this device yet (see noteWipePending). */
+export function pendingWipes(): string[] {
   try {
     const v: unknown = JSON.parse(localStorage.getItem(UNWIPED_KEY) ?? '[]');
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
@@ -583,7 +569,7 @@ function readUnwiped(): string[] {
  * again, and when Dosely next starts (see account.finishInterruptedDeletions).
  */
 export function noteWipePending(userId: string, on: boolean): void {
-  const list = readUnwiped().filter((id) => id !== userId);
+  const list = pendingWipes().filter((id) => id !== userId);
   if (on) list.push(userId);
   try {
     if (list.length) localStorage.setItem(UNWIPED_KEY, JSON.stringify(list.slice(-MAX_DELETED)));
@@ -591,11 +577,6 @@ export function noteWipePending(userId: string, on: boolean): void {
   } catch {
     /* storage unavailable */
   }
-}
-
-/** Accounts signed out here whose data couldn't all be removed from this device yet (see noteWipePending). */
-export function pendingWipes(): string[] {
-  return readUnwiped();
 }
 
 /** Each account's mark as this tab last saw it (to tell when another tab deletes one). */

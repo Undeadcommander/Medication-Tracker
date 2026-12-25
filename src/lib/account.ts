@@ -4,6 +4,7 @@
 import { clearSession, deleteFirebaseUser, loadSession, reauthenticateForDeletion, signOut, type User } from './auth';
 import { clearCachedAvatar } from './avatarCache';
 import { clearDrugInfoCache } from './drugCache';
+import { firebaseUid } from './firebaseUid';
 import { disablePush, forgetReminderState, stopLocalReminders, syncReminders } from './push';
 import {
   accountsInUse,
@@ -33,10 +34,6 @@ import {
 import type { PendingSummary } from './syncOps';
 
 export type DeleteStep = 'confirming' | 'cloud' | 'account' | 'device';
-
-function firebaseUid(user: User): string | undefined {
-  return user.provider === 'google' && user.id.startsWith('firebase:') ? user.id.slice('firebase:'.length) : undefined;
-}
 
 /** Notifications already on screen can name medications. */
 export async function closeShownNotifications(): Promise<void> {
@@ -477,14 +474,6 @@ export async function finishInterruptedDeletions(): Promise<void> {
     }
   }
   await clearStaleSyncCache().catch(() => {});
-}
-
-/**
- * The account has leftovers on this device to remove before it's used here again: it was deleted
- * here, or signed out without its data all being removed (see finishDeletionBeforeReuse).
- */
-export function needsCleanupBeforeReuse(userId: string): boolean {
-  return isAccountDeleted(userId) || pendingWipes().includes(userId);
 }
 
 /**

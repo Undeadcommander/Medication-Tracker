@@ -3,7 +3,6 @@ import {
   applyScheduleEdit,
   describeSchedule,
   effectiveTimes,
-  isDueOn,
   makeSchedule,
   nextOccurrence,
   occurrencesBetween,
@@ -70,12 +69,12 @@ describe('custom', () => {
     };
     expect(effectiveTimes(s)).toEqual(['07:30', '22:15']);
     expect(occurrencesBetween(s, d(2026, 3, 1), d(2026, 3, 10))).toHaveLength(4);
-    expect(isDueOn(s, d(2026, 3, 3))).toBe(false);
+    expect(occurrencesOn(s, d(2026, 3, 3))).toHaveLength(0);
   });
 
   it('nothing before start date', () => {
     const s = makeSchedule('daily', '2026-05-10');
-    expect(isDueOn(s, d(2026, 5, 9))).toBe(false);
+    expect(occurrencesOn(s, d(2026, 5, 9))).toHaveLength(0);
     expect(nextOccurrence(s, d(2026, 5, 1))?.getDate()).toBe(10);
   });
 });
@@ -253,13 +252,13 @@ describe('editing a schedule keeps its history', () => {
     expect(hours(occurrencesOn(next, d(2026, 1, 10)))).toEqual(['10@8:00']);
   });
 
-  it('isDueOn follows the rule in force on that day', () => {
+  it('occurrencesOn follows the rule in force on that day', () => {
     const next = applyScheduleEdit(timed('daily', ['09:00']), {
       ...timed('custom', ['09:00']), unit: 'week', interval: 1, weekdays: [1],
     }, d(2026, 1, 10, 12)); // Sat Jan 10 2026
-    expect(isDueOn(next, d(2026, 1, 9))).toBe(true); // Fri, old daily rule
-    expect(isDueOn(next, d(2026, 1, 11))).toBe(false); // Sun
-    expect(isDueOn(next, d(2026, 1, 12))).toBe(true); // Mon
+    expect(occurrencesOn(next, d(2026, 1, 9)).length > 0).toBe(true); // Fri, old daily rule
+    expect(occurrencesOn(next, d(2026, 1, 11))).toHaveLength(0); // Sun
+    expect(occurrencesOn(next, d(2026, 1, 12)).length > 0).toBe(true); // Mon
   });
 });
 
@@ -274,12 +273,6 @@ describe('restarting a schedule on a chosen day', () => {
     const next = applyScheduleEdit(eod(), eod(), d(2026, 1, 10), '2026-01-10');
     expect(next.startDate).toBe('2026-01-01');
     expect(next.rhythmStart).toBe('2026-01-10');
-    expect(range(next)).toEqual([5, 7, 9, 10, 12, 14, 16]);
-  });
-
-  it('restarts tomorrow, leaving today on the old schedule', () => {
-    // Jan 9 (an on day) at noon, restart Jan 10.
-    const next = applyScheduleEdit(eod(), eod(), d(2026, 1, 10), '2026-01-10');
     expect(range(next)).toEqual([5, 7, 9, 10, 12, 14, 16]);
     expect(nextOccurrence(next, d(2026, 1, 9, 12))?.getTime()).toBe(d(2026, 1, 10, 9).getTime());
   });
@@ -307,6 +300,23 @@ describe('restarting a schedule on a chosen day', () => {
     expect(now.rhythmStart).toBe('2026-01-10');
     expect(range(now)).toEqual([5, 7, 9, 10, 12, 14, 16]);
     expect(occurrencesOn(now, d(2026, 1, 10))[0].getHours()).toBe(8);
+  });
+
+  it('nextOccurrence finds doses for schedules repeating up to 60 weeks apart (D01-B2)', () => {
+    const s: Schedule = {
+      preset: 'custom',
+      interval: 60,
+      unit: 'week',
+      weekdays: [1], // Monday
+      useSpecificTimes: true,
+      times: ['09:00'],
+      startDate: '2026-01-05', // Monday
+    };
+    const next = nextOccurrence(s, d(2026, 1, 6, 9));
+    expect(next).not.toBeNull();
+    expect(next!.getFullYear()).toBe(2027);
+    expect(next!.getMonth()).toBe(2); // March
+    expect(next!.getDate()).toBe(1);
   });
 
   it('a weekly rule restarts which weeks are on, not its weekdays', () => {

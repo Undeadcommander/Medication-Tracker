@@ -19,11 +19,6 @@ export interface PlatformInfo {
   supportsPush: boolean;
 }
 
-/** Reminder text is always discreet (shared/reminderText.ts): it never names a medication. */
-export interface SyncOptions {
-  horizonDays?: number;
-}
-
 export type SwMessage = { type: 'dose-taken'; medId: string; scheduledFor: string };
 
 /** Site base path: '/' unless the build sets --base (e.g. '/Medication-Tracker/' for a subpath host). */
@@ -75,20 +70,12 @@ const GROUP_ACTIONS = [{ action: 'snooze', title: 'Snooze 10 min' }];
 // ---------- platform ----------
 
 export function getPlatformInfo(): PlatformInfo {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
-    return { isIOS: false, isStandalone: false, supportsNotifications: false, supportsPush: false };
-  }
   const ua = navigator.userAgent || '';
   const isIOS =
     /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1);
-  let isStandalone = false;
-  try {
-    isStandalone =
-      window.matchMedia?.('(display-mode: standalone)').matches === true ||
-      (navigator as Navigator & { standalone?: boolean }).standalone === true;
-  } catch {
-    /* ignore */
-  }
+  const isStandalone =
+    window.matchMedia?.('(display-mode: standalone)').matches === true ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
   return {
     isIOS,
     isStandalone,
@@ -464,12 +451,10 @@ export function groupDoses(doses: PushDose[]): PushReminder[] {
 function buildReminders(
   meds: Medication[],
   doseLogs: DoseLog[],
-  opts: SyncOptions,
-): { reminders: PushReminder[]; missed: PushDose[]; dismissed: string[]; logged: Set<string> } {
+): { reminders: PushReminder[]; missed: PushDose[]; dismissed: string[]; activeMedIds: string[]; logged: Set<string> } {
   const now = Date.now();
-  const horizon = Math.max(1, Math.min(opts.horizonDays ?? 30, 365));
   const from = new Date(now);
-  const to = new Date(now + horizon * 86_400_000);
+  const to = new Date(now + 30 * 86_400_000);
 
   // Only logs near or after now can matter (a reminder is for a future dose; "dismissed" looks back
   // 12h). With a year of history that is most of the array, so skip old ones by comparing the ISO
@@ -492,12 +477,14 @@ function buildReminders(
   // groups were worked out again) is never scheduled again, here or on the push server.
   const shown = shownKeys();
   const upcoming: PushDose[] = [];
+  const activeMedIds: string[] = [];
   // Recently due, still unlogged: local mode only (the push server never gets past reminders).
   // At most one per medication, the most recent, so reopening after several misses doesn't spam.
   const missed: PushDose[] = [];
   const catchupStart = now - LOCAL_CATCHUP_MS;
   for (const med of meds) {
     if (!med.notificationsEnabled) continue;
+    activeMedIds.push(med.id);
     let latestMissed: PushDose | null = null;
     // Don't catch up on doses due before the med was added, its schedule changed, or its reminders
     // were turned on: the user may already have taken them, and an alert then is just noise.
@@ -517,7 +504,7 @@ function buildReminders(
     if (latestMissed) missed.push(latestMissed);
   }
   missed.sort(byTime);
-  return { reminders: groupDoses(upcoming), missed, dismissed: dismissed.slice(-500), logged };
+  return { reminders: groupDoses(upcoming), missed, dismissed: dismissed.slice(-500), activeMedIds, logged };
 }
 
 // ---------- local fallback scheduler ----------
@@ -771,9 +758,9 @@ let syncChain: Promise<unknown> = Promise.resolve();
 let lastPostSig = '';
 let lastPostAt = 0;
 
-async function postReminders(reminders: PushReminder[], dismissed: string[]): Promise<boolean> {
+async function postReminders(reminders: PushReminder[], dismissed: string[], activeMedIds: string[]): Promise<boolean> {
   const capped = reminders.slice(0, MAX_SERVER_REMINDERS);
-  const sig = `${capped.length}:${capped.map((r) => `${r.id}|${dosesOf(r).map((d) => doseId(d.medId, d.at)).join('+')}`).join(';')}:${dismissed.join(',')}`;
+  const sig = `${capped.length}:${capped.map((r) => `${r.id}|${dosesOf(r).map((d) => doseId(d.medId, d.at)).join('+')}`).join(';')}:${dismissed.join(',')}:${activeMedIds.join(',')}`;
   if (sig === lastPostSig && Date.now() - lastPostAt < 30_000) return true;
   // Nothing to remind about, and the server can't know this device (its id was forgotten on
   // signing out): don't register it again just to send it an empty list.
@@ -781,7 +768,7 @@ async function postReminders(reminders: PushReminder[], dismissed: string[]): Pr
 
   const deviceId = getDeviceId();
   const send = () =>
-    fetchJson(api('push/reminders'), { method: 'POST', body: { deviceId, reminders: capped, dismissed } }, 20_000);
+    fetchJson(api('push/reminders'), { method: 'POST', body: { deviceId, reminders: capped, dismissed, activeMedIds } }, 20_000);
   let res = await send();
   if (res.status === 404 && !capped.length) return true; // the server has nothing for it already
   if (res.status === 404) {
@@ -803,7 +790,6 @@ async function postReminders(reminders: PushReminder[], dismissed: string[]): Pr
 async function doSync(
   meds: Medication[],
   doseLogs: DoseLog[],
-  opts: SyncOptions,
 ): Promise<{ count: number; mode: 'push' | 'local' | 'off' }> {
   let state: PushState;
   try {
@@ -818,14 +804,14 @@ async function doSync(
     return { count: 0, mode: 'off' };
   }
 
-  const { reminders, missed, dismissed, logged } = buildReminders(meds, doseLogs, opts);
+  const { reminders, missed, dismissed, activeMedIds, logged } = buildReminders(meds, doseLogs);
   lastLogged = logged;
 
   if (state === 'subscribed') {
     try {
       const reg = await activeRegistration();
       const cur = reg ? await ensureCurrentSubscription(reg) : null;
-      if (cur && (await postReminders(reminders, dismissed))) {
+      if (cur && (await postReminders(reminders, dismissed, activeMedIds))) {
         clearLocalTimers();
         lastReminders = [];
         lastMissed = [];
@@ -851,10 +837,9 @@ async function doSync(
 export function syncReminders(
   meds: Medication[],
   doseLogs: DoseLog[],
-  opts: SyncOptions = {},
 ): Promise<{ count: number; mode: 'push' | 'local' | 'off' }> {
   // Serialise calls so out-of-order completions can't leave stale state behind.
-  const run = syncChain.then(() => doSync(meds, doseLogs, opts));
+  const run = syncChain.then(() => doSync(meds, doseLogs));
   syncChain = run.catch(() => undefined);
   return run;
 }
@@ -909,20 +894,14 @@ const PENDING_KEY = 'medtracker.pendingTakes';
 const PENDING_TTL_MS = 2 * 86_400_000;
 const PENDING_LOCK = 'medtracker-pending-takes';
 const PENDING_EVENT = 'medtracker:pending-takes';
-/** Fallback when localStorage is unavailable (dedupes within this tab only). */
+/** Fallback when localStorage is unavailable or full (dedupes within this tab only). */
 let memoryPending: PendingTake[] = [];
+let memoryPendingDirty = false;
+/** Snapshot of localStorage when a write failed, so we detect if another tab writes later. */
+let memoryPendingBase: string | null = null;
 
-function readPending(): PendingTake[] {
-  let parsed: unknown;
-  try {
-    const raw = localStorage.getItem(PENDING_KEY);
-    if (!raw) return [];
-    parsed = JSON.parse(raw);
-  } catch {
-    parsed = memoryPending;
-  }
+function validPending(parsed: unknown, now: number): PendingTake[] {
   if (!Array.isArray(parsed)) return [];
-  const now = Date.now();
   return parsed.filter(
     (t): t is PendingTake =>
       !!t &&
@@ -933,12 +912,41 @@ function readPending(): PendingTake[] {
   );
 }
 
+function readPending(): PendingTake[] {
+  const now = Date.now();
+  let raw: string | null | undefined;
+  let stored: PendingTake[] = [];
+  try {
+    raw = localStorage.getItem(PENDING_KEY);
+    if (raw) stored = validPending(JSON.parse(raw), now);
+  } catch {
+    return validPending(memoryPending, now);
+  }
+  if (!memoryPendingDirty) return stored;
+  const mem = validPending(memoryPending, now);
+  if (raw === memoryPendingBase) return mem;
+  const merged = [...stored];
+  for (const t of mem) {
+    if (!merged.some((x) => x.medId === t.medId && x.scheduledFor === t.scheduledFor)) merged.push(t);
+  }
+  return merged;
+}
+
 function writePending(list: PendingTake[]): void {
   try {
     if (list.length) localStorage.setItem(PENDING_KEY, JSON.stringify(list));
     else localStorage.removeItem(PENDING_KEY);
+    memoryPending = [];
+    memoryPendingDirty = false;
+    memoryPendingBase = null;
   } catch {
     memoryPending = list;
+    memoryPendingDirty = true;
+    try {
+      memoryPendingBase = localStorage.getItem(PENDING_KEY);
+    } catch {
+      memoryPendingBase = null;
+    }
   }
 }
 
@@ -988,6 +996,8 @@ export function pendingTakeCount(): number {
  */
 export function forgetReminderState(): void {
   memoryPending = [];
+  memoryPendingDirty = false;
+  memoryPendingBase = null;
   shownLocally.clear();
   lastLogged = new Set();
   memoryDeviceId = null;
@@ -1005,7 +1015,6 @@ export function forgetReminderState(): void {
 
 /** Called when takes are queued, from this tab or another one. */
 export function onPendingTakesChange(handler: () => void): () => void {
-  if (typeof window === 'undefined') return () => {};
   const onStorage = (e: StorageEvent) => {
     if (e.key === null || e.key === PENDING_KEY) handler();
   };

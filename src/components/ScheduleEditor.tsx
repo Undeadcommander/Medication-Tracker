@@ -11,9 +11,7 @@ interface Props {
   value: Schedule;
   /** The start date saved before this edit, when editing an existing medication. */
   savedStartDate?: string;
-  /** Show the start date as text instead of a field (changing the schedule from now on). */
-  lockStartDate?: boolean;
-  /** With lockStartDate: the day the new schedule (and its every-N-day count) starts. */
+  /** When changing a schedule from now on: the day the new schedule (and its every-N-day count) starts (locks start date). */
   restart?: RestartDay;
   onRestartChange?: (r: RestartDay) => void;
   onChange: (s: Schedule) => void;
@@ -65,7 +63,7 @@ function fitTimes(times: string[], count: number | undefined, preset: FrequencyP
   return out;
 }
 
-export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false, restart, onRestartChange, onChange }: Props) {
+export function ScheduleEditor({ value: s, savedStartDate, restart, onRestartChange, onChange }: Props) {
   const uid = useId();
   const set = (patch: Partial<Schedule>) => onChange({ ...s, ...patch });
   // Until the user picks times, the schedule follows its preset's usual ones.
@@ -172,7 +170,7 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
         </div>
       </div>
 
-      {lockStartDate && restart && onRestartChange && (
+      {restart && onRestartChange && (
         <div className="field">
           <span className="field-label" id={`${uid}-restart`}>
             New schedule starts
@@ -196,7 +194,7 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
       )}
 
       <div className="form-grid">
-        {lockStartDate ? (
+        {restart ? (
           <div className="field">
             <span className="field-label">First started</span>
             <p className="fixed-value">{formatDay(fromDateKey(s.startDate))}</p>
@@ -219,7 +217,7 @@ export function ScheduleEditor({ value: s, savedStartDate, lockStartDate = false
             value={s.endDate}
             empty="Never"
             clearLabel="No end date"
-            min={earliestEnd(s.startDate, lockStartDate ? restart : undefined)}
+            min={earliestEnd(s.startDate, restart)}
             onChange={(d) => set({ endDate: d })}
           />
         </div>

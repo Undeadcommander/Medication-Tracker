@@ -21,6 +21,7 @@ import { staysUnder } from './lib/leave';
 import { startBackButton, useBackButton } from './lib/useBackButton';
 import { clearSession, completeRedirectSignIn, lastSignInAttempt, loadSession, saveSession, signOut, watchAuth, type User } from './lib/auth';
 import { encryptionMarker } from './lib/encryptionMarker';
+import { firebaseUid } from './lib/firebaseUid';
 import {
   accountDeletedSince,
   checkDeletedElsewhere,
@@ -584,7 +585,7 @@ function Tracker({
   onEnded: (message: string) => void;
 }) {
   // Google accounts sync through Firestore; the Firebase uid follows the "firebase:" prefix.
-  const syncUid = user.provider === 'google' && user.id.startsWith('firebase:') ? user.id.slice('firebase:'.length) : undefined;
+  const syncUid = firebaseUid(user);
   const {
     data,
     loaded,

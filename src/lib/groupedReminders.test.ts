@@ -438,7 +438,7 @@ describe('push path payload', () => {
       },
     });
 
-    const posted: { url: string; body: { deviceId: string; reminders: NotificationOpts['data']['reminder'][] } }[] = [];
+    const posted: { url: string; body: { deviceId: string; reminders: NotificationOpts['data']['reminder'][]; activeMedIds?: string[] } }[] = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
@@ -459,15 +459,19 @@ describe('push path payload', () => {
         med('a', ['09:30'], { instructions: 'Take with food' }),
         med('b', ['09:35']),
         med('c', ['10:00']),
-      ],
+        // Course ended yesterday (no future doses), but notifications still enabled: activeMedIds keeps its snooze alive.
+        { ...med('ended', ['08:00']), schedule: { ...med('ended', ['08:00']).schedule, endDate: '2026-06-09' } },
+        // Notifications disabled: omitted from activeMedIds.
+        { ...med('muted', ['09:30']), notificationsEnabled: false },
+      ].map((m) => (m.id === 'ended' ? m : { ...m, schedule: { ...m.schedule, endDate: '2026-06-10' } })),
       [],
-      { horizonDays: 1 },
     );
 
     expect(res.mode).toBe('push');
     expect(showNotification).not.toHaveBeenCalled();
     expect(posted).toHaveLength(1);
-    const { reminders } = posted[0].body;
+    const { reminders, activeMedIds } = posted[0].body;
+    expect(activeMedIds).toEqual(['a', 'b', 'c', 'ended']);
     expect(reminders).toHaveLength(2);
     expect(reminders[0]).toEqual({
       id: `a@${at(9, 30)}`,

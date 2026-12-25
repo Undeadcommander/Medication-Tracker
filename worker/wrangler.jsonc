@@ -4,8 +4,6 @@
   "name": "dosely-push",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  // Not needed: no Node APIs are used. Web Push uses WebCrypto.
-  "compatibility_flags": [],
   "workers_dev": true,
   "durable_objects": {
     "bindings": [{ "name": "PUSH_STORE", "class_name": "PushStore" }]

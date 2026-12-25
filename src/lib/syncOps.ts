@@ -5,6 +5,16 @@ import type { AppData, DoseLog, Medication } from '../../shared/types';
 import { diffById } from './arrayDiff';
 import { mergeMed } from './supply';
 import { validateDoseLog, validateMedication } from './mergeData';
+import {
+  logDocId,
+  logMonth,
+  logShard,
+  queueKey,
+  type OpRef,
+  type QueuedOp,
+} from './syncQueue';
+
+export { logDocId, logMonth, logShard, queueKey, type OpRef, type QueuedOp };
 
 /** One change to push. */
 export type SyncOp =
@@ -16,29 +26,6 @@ export type SyncOp =
 
 /** Dose history is kept for a year (older logs are dropped here and removed from the cloud). */
 export const LOG_RETENTION_MS = 366 * 86_400_000;
-
-/** Month (UTC) of a scheduled time. */
-export function logMonth(scheduledFor: string): string {
-  const d = new Date(scheduledFor);
-  return Number.isNaN(d.getTime()) ? 'unknown' : d.toISOString().slice(0, 7);
-}
-
-/** Dose logs are split by month and by medication into this many documents (Firestore caps a document at 1 MiB). */
-const LOG_SHARDS = 32;
-
-export function logShard(medId: string): string {
-  let h = 0x811c9dc5; // FNV-1a
-  for (let i = 0; i < medId.length; i++) {
-    h ^= medId.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return ((h >>> 0) % LOG_SHARDS).toString(36);
-}
-
-/** The cloud document a dose log belongs in, e.g. `2026-02~1f`. */
-export function logDocId(log: Pick<DoseLog, 'medId' | 'scheduledFor'>): string {
-  return `${logMonth(log.scheduledFor)}~${logShard(log.medId)}`;
-}
 
 /** Firestore rejects `undefined`; JSON round-tripping drops those keys. */
 export function plain<T>(value: T): T {
@@ -68,24 +55,6 @@ export function diffAppData(prev: AppData, next: AppData): SyncOp[] {
 // ---------------------------------------------------------------------------------------------
 // Queued uploads
 // ---------------------------------------------------------------------------------------------
-
-/**
- * What a queued upload refers to: an item, not its contents. The contents are read from the local
- * copy when the upload is built, so a queued upload always sends the latest version (an old copy
- * can't overwrite a newer edit, whatever order tabs flush in), repeated edits of one item share one
- * entry, and the queue stays small even when everything is queued on a first sync. For a log, it's
- * the log in one particular cloud document: written there if the local log belongs there,
- * otherwise removed from there.
- */
-export type OpRef =
-  | { kind: 'med'; id: string; upsert?: true; del?: true }
-  | { kind: 'log'; id: string; doc: string; upsert?: true; del?: true };
-// `upsert`: queued to upload the item (an edit, not a deletion). If the item is then missing
-// from the local copy, there's nothing to upload: it isn't taken as deleted, since a deletion
-// queues its own entry (see sync.ts withMine). Without it (deletions, and entries queued by older
-// versions), the local copy decides: a missing item is deleted in the cloud.
-// `del`: the latest change queued for the item was its deletion here. (Other entries without
-// `upsert`, e.g. tidy-ups, may be for items that are still here.) See applyQueuedDeletions.
 
 export function refKey(r: OpRef): string {
   return r.kind === 'med' ? `m|${r.id}` : `l|${r.id}|${r.doc}`;
@@ -152,18 +121,6 @@ export function applyQueuedDeletions(data: AppData, queued: OpRef[]): AppData {
   if (medications.length === data.medications.length && doseLogs.length === data.doseLogs.length) return data;
   return { version: 1, medications, doseLogs };
 }
-
-/** An entry of the upload queue (see sync.ts). */
-export interface QueuedOp {
-  id: string;
-  /** The item to upload; its contents are read from the local copy when the upload is built. */
-  ref: OpRef;
-  /** The tab that queued it (the only one that uploads it); missing in queues from older versions. */
-  owner?: string;
-}
-
-/** Where an account's upload queue is kept: localStorage, shared by this device's tabs. */
-export const queueKey = (uid: string) => `medtracker.syncq.${uid}`;
 
 /** Queue entries, including ones stored by older versions (which held whole ops, or monthly log documents). */
 export function parseQueue(raw: string | null): QueuedOp[] {
@@ -240,8 +197,6 @@ export interface RemoteState {
   duplicateLogs: { id: string; doc: string }[];
   /** Logs of medications that aren't live, by medication. */
   orphanLogs: { id: string; doc: string; medId: string }[];
-  /** Items that failed validation and were ignored. */
-  rejected: number;
 }
 
 const medMemo = new WeakMap<object, Medication | null>();
@@ -289,7 +244,6 @@ const newerLog = (a: DoseLog, b: DoseLog) => {
 };
 
 export function remoteToAppData(docs: RemoteDocs): RemoteState {
-  let rejected = 0;
   const tombstones = new Set(docs.tombstones);
   const invalidMedIds = new Set<string>();
   const medications: Medication[] = [];
@@ -297,10 +251,7 @@ export function remoteToAppData(docs: RemoteDocs): RemoteState {
     if (tombstones.has(id)) continue;
     const med = validMed(raw);
     if (med && med.id === id) medications.push(med);
-    else {
-      rejected++;
-      invalidMedIds.add(id);
-    }
+    else invalidMedIds.add(id);
   }
 
   const live = new Set(medications.map((m) => m.id));
@@ -311,10 +262,7 @@ export function remoteToAppData(docs: RemoteDocs): RemoteState {
   for (const { id: doc, logs } of docs.logDocs) {
     for (const [logId, raw] of Object.entries(logs)) {
       const log = validLog(raw);
-      if (!log || log.id !== logId) {
-        rejected++;
-        continue;
-      }
+      if (!log || log.id !== logId) continue;
       const at = logLocations.get(logId);
       if (at) at.push(doc);
       else logLocations.set(logId, [doc]);
@@ -349,7 +297,6 @@ export function remoteToAppData(docs: RemoteDocs): RemoteState {
     misfiled,
     duplicateLogs,
     orphanLogs,
-    rejected,
   };
 }
 

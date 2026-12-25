@@ -501,6 +501,9 @@ export class PushStore extends DurableObject<Env> {
         ? body.dismissed.filter((x): x is string => typeof x === 'string').slice(0, MAX_DISMISSED)
         : [],
     );
+    const activeMedIds = Array.isArray(body.activeMedIds)
+      ? body.activeMedIds.filter((x): x is string => typeof x === 'string').slice(0, MAX_REMINDERS)
+      : null;
     // Same order as server/index.ts: an unknown device is a 404 (the client re-subscribes on it)
     // before any item is validated; a bad item then rejects the whole request untouched.
     const device = this.requireDevice(deviceId);
@@ -552,19 +555,26 @@ export class PushStore extends DurableObject<Env> {
       seen.add(out.id);
       next.push(out);
     }
-    // Snoozed copies are server-side only. Keep each dose in one unless it was handled in the app
-    // (dismissed) or its medication no longer has reminders (deleted, or notifications turned off).
-    const activeMeds = new Set<string>();
+    // Snoozes are server-side only, and ordinary reminders that just became due (or are waiting for
+    // a retry) are omitted from the client's future-only list. Keep each dose in both unless it was
+    // handled in the app (dismissed), already delivered (for non-snoozes), or its medication no
+    // longer has reminders (deleted, or notifications turned off).
+    const activeMeds = new Set<string>(activeMedIds ?? []);
     for (const r of next) for (const m of membersOf(r)) activeMeds.add(m.medId);
     for (const s of existing.values()) {
-      // A snooze that came due but hasn't been sent yet (the alarm is about to run) is kept too.
-      if (!s.snoozed || s.at < now - STALE_MS || seen.has(s.id)) continue;
+      const isDueOrdinary = !s.snoozed && s.at <= now;
+      if ((!s.snoozed && !isDueOrdinary) || s.at < now - STALE_MS || seen.has(s.id)) continue;
       const members = membersOf(s);
-      const keep = members.filter((m) => activeMeds.has(m.medId) && !dismissed.has(m.id));
+      const keep = members.filter(
+        (m) => activeMeds.has(m.medId) && !dismissed.has(m.id) && (Boolean(s.snoozed) || (m.at <= now && !sent.has(m.id))),
+      );
       if (!keep.length) continue;
-      if (keep.length === members.length) next.push(s);
-      else {
+      if (keep.length === members.length) {
+        seen.add(s.id);
+        next.push(s);
+      } else if (s.snoozed) {
         const group = keep.length >= 2;
+        seen.add(s.id);
         next.push({
           ...s,
           med_id: keep[0].medId,
@@ -572,6 +582,12 @@ export class PushStore extends DurableObject<Env> {
           orig_id: group ? s.orig_id : keep[0].id,
           orig_at: keep[0].at,
         });
+      } else {
+        const first = keep[0];
+        const id = doseId(first.medId, first.at);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        next.push(row(first.medId, first.at, id, keep));
       }
     }
     next.sort((a, b) => a.at - b.at);
@@ -698,7 +714,7 @@ export class PushStore extends DurableObject<Env> {
   }
 
   private async push(signer: VapidSigner, deviceId: string, target: PushTarget, payload: string): Promise<SendResult> {
-    const { result, status, detail } = await sendPush(signer, target, payload, { ttl: 3600, urgency: 'high' });
+    const { result, status, detail } = await sendPush(signer, target, payload);
     const who = `${deviceId.slice(0, 6)}…`;
     const why = `${status || 'no response'}${detail ? `: ${detail}` : ''}`;
     if (result === 'gone') console.warn(`[push] ${who} subscription no longer valid (${why}); removing device.`);
@@ -800,8 +816,8 @@ export class PushStore extends DurableObject<Env> {
     }
   }
 
-  /** Sends one device's share of a run, in order, stopping if the subscription is gone. Returns attempts. */
-  private async sendForDevice(signer: VapidSigner, rows: DueRow[], now: number): Promise<number> {
+  /** Sends one device's share of a run, in order, stopping if the subscription is gone. */
+  private async sendForDevice(signer: VapidSigner, rows: DueRow[], now: number): Promise<void> {
     const d = rows[0];
     const deviceId = d.device_id;
     const today = Math.floor(now / DAY_MS);
@@ -811,7 +827,7 @@ export class PushStore extends DurableObject<Env> {
       // Bounds what one device (e.g. a fake one with thousands of reminders) can cost per day.
       console.warn(`[push] ${deviceId.slice(0, 6)}… reached its daily limit of ${cap} pushes; dropping its due reminders.`);
       this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND due_at <= ?', deviceId, now);
-      return 0;
+      return;
     }
     let attempts = 0;
     let lastOk: number | null = null;
@@ -859,7 +875,7 @@ export class PushStore extends DurableObject<Env> {
         });
       } else if (result === 'gone') {
         this.dropDevice(deviceId);
-        return attempts; // skip the device's other reminders
+        return; // skip the device's other reminders
       } else if (result === 'drop') {
         this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND id = ?', deviceId, r.id);
       } else {
@@ -881,15 +897,13 @@ export class PushStore extends DurableObject<Env> {
       deviceId,
       d.rev,
     );
-    return attempts;
   }
 
-  /** Sends up to BATCH_SIZE due reminders, then re-arms for the rest. Returns how many were attempted. */
-  async tick(): Promise<number> {
+  /** Sends up to BATCH_SIZE due reminders, then re-arms for the rest. */
+  async tick(): Promise<void> {
     // A tick already in flight re-arms when it ends.
-    if (this.ticking) return 0;
+    if (this.ticking) return;
     this.ticking = true;
-    let attempted = 0;
     let backoff = 0;
     try {
       const now = Date.now();
@@ -900,7 +914,7 @@ export class PushStore extends DurableObject<Env> {
       if (!v.ok) {
         // Misconfigured (logged once): send nothing, drop nothing, check again later.
         backoff = BACKOFF_MS;
-        return 0;
+        return;
       }
       const due = this.selectDue(now);
       const byDevice = new Map<string, DueRow[]>();
@@ -912,7 +926,7 @@ export class PushStore extends DurableObject<Env> {
       // Devices in parallel (bounded), each device's own reminders in order.
       await runPool([...byDevice.values()], PUSH_CONCURRENCY, async (rows) => {
         try {
-          attempted += await this.sendForDevice(v.signer, rows, now);
+          await this.sendForDevice(v.signer, rows, now);
         } catch (err) {
           console.error('[push] send error:', err);
           backoff = BACKOFF_MS;
@@ -935,6 +949,5 @@ export class PushStore extends DurableObject<Env> {
         console.error('[push] could not re-arm alarm:', err);
       }
     }
-    return attempted;
   }
 }

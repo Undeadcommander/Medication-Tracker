@@ -584,25 +584,30 @@ export async function fetchDrugInfo(name: string, rxcui?: string, signal?: Abort
   // Nothing found, but something couldn't be reached: that doesn't mean the medication is unknown.
   if (failures.count && !resolvedRxcui && !label) throw new Error("Couldn't reach the drug databases");
 
-  const drugClasses = dedupeCI(classLists.flatMap((l) => l ?? [])).slice(0, 4);
-  const genericName = genericFromRxnorm ?? (label?.genericName ? titleCase(label.genericName) : undefined);
-  const brandNames = related.brands.length
-    ? related.brands.slice(0, 8)
-    : dedupeCI(label?.brandNames ?? []).slice(0, 4);
+  const clip = (s: string, max: number) => (s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`);
+  const clipList = (list: string[], max: number) => list.map((s) => clip(s, max)).filter(Boolean);
+  const drugClasses = clipList(dedupeCI(classLists.flatMap((l) => l ?? [])).slice(0, 4), 200);
+  const rawGeneric = genericFromRxnorm ?? (label?.genericName ? titleCase(label.genericName) : undefined);
+  const genericName = rawGeneric ? clip(rawGeneric, 200) : undefined;
+  const brandNames = clipList(
+    related.brands.length ? related.brands.slice(0, 8) : dedupeCI(label?.brandNames ?? []).slice(0, 4),
+    200,
+  );
+  const safeRxcui = resolvedRxcui && resolvedRxcui.length <= 50 ? resolvedRxcui : undefined;
 
   const info: DrugInfo = {
-    rxcui: resolvedRxcui,
+    rxcui: safeRxcui,
     genericName,
     brandNames,
     drugClasses,
-    purpose: label?.purpose,
+    purpose: label?.purpose ? clip(label.purpose, 1000) : undefined,
     indications: label?.indications,
     dosageAndAdministration: label?.dosageAndAdministration,
     warnings: label?.warnings,
     boxedWarning: label?.boxedWarning,
     sideEffects: label?.sideEffects,
     interactions: label?.interactions,
-    sources: sourceLinks(genericName ?? searchName, resolvedRxcui),
+    sources: sourceLinks(genericName ?? searchName, safeRxcui),
     fetchedAt: new Date().toISOString(),
   };
   // Only cache complete lookups so a transient network failure isn't remembered for 30 days.

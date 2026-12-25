@@ -28,13 +28,36 @@ vi.mock('../lib/strengthEngine', async (importOriginal) => {
 });
 
 // Decrypting a backup is under the test's control (see the import describe below).
-const vaultCtl = vi.hoisted(() => ({ decrypts: [] as { resolve: (d: unknown) => void }[] }));
+const vaultCtl = vi.hoisted(() => ({
+  decrypts: [] as { resolve: (d: unknown) => void }[],
+  nextRead: null as Promise<unknown> | null,
+}));
 vi.mock('../lib/vault', async (importOriginal) => {
   const real = await importOriginal<typeof import('../lib/vault')>();
   return {
     ...real,
-    readVaultFile: vi.fn(async (f: { name: string }) => ({ file: f.name })),
+    readVaultFile: vi.fn(async (f: { name: string }) => {
+      if (vaultCtl.nextRead) {
+        const p = vaultCtl.nextRead;
+        vaultCtl.nextRead = null;
+        return p;
+      }
+      return { file: f.name };
+    }),
     decryptVault: vi.fn(() => new Promise((resolve) => vaultCtl.decrypts.push({ resolve }))),
+  };
+});
+
+const pushCtl = vi.hoisted(() => ({
+  state: 'default' as 'default' | 'granted' | 'subscribed' | 'denied',
+  enableResult: 'default' as 'default' | 'granted' | 'subscribed' | 'denied',
+}));
+vi.mock('../lib/push', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../lib/push')>();
+  return {
+    ...real,
+    getPushState: vi.fn(async () => pushCtl.state),
+    enablePush: vi.fn(async () => pushCtl.enableResult),
   };
 });
 
@@ -50,258 +73,12 @@ vi.mock('../lib/account', async (importOriginal) => {
 import { deleteAccount, signOutAndClear, type DeleteResult } from '../lib/account';
 import { DeleteAccountDialog } from './DeleteAccountDialog';
 import { ExportImportDialog } from './ExportImportDialog';
+import { MedForm } from './MedForm';
+import { NotificationSettings } from './NotificationSettings';
 import { SyncEncryptionDialog } from './SyncEncryptionDialog';
 import { SignOutDialog } from './SignOutDialog';
-import { onDemand } from './lazyDialogs';
-
-interface FakeEl {
-  nodeType: number;
-  tagName: string;
-  nodeName: string;
-  id: string;
-  className: string;
-  childNodes: FakeNode[];
-  children: FakeEl[];
-  style: Record<string, string> & { setProperty(k: string, v: string): void; removeProperty(k: string): void };
-  dataset: Record<string, string>;
-  ownerDocument: FakeDoc;
-  parentNode: FakeNode | null;
-  offsetParent: object | null;
-  _attrs: Map<string, string>;
-  _listeners: Map<string, Set<(e: unknown) => void>>;
-  setAttribute(k: string, v: string): void;
-  getAttribute(k: string): string | null;
-  removeAttribute(k: string): void;
-  hasAttribute(k: string): boolean;
-  addEventListener(t: string, fn: (e: unknown) => void): void;
-  removeEventListener(t: string, fn: (e: unknown) => void): void;
-  dispatchEvent(ev: Record<string, unknown>): boolean;
-  click(): void;
-  focus(): void;
-  contains(other: FakeNode | null): boolean;
-  querySelectorAll(sel: string): FakeEl[];
-  querySelector(sel: string): FakeEl | null;
-  appendChild<T extends FakeNode>(c: T): T;
-  insertBefore<T extends FakeNode>(c: T, ref: FakeNode | null): T;
-  removeChild<T extends FakeNode>(c: T): T;
-  readonly firstChild: FakeNode | null;
-  textContent: string;
-}
-
-type FakeNode =
-  | FakeEl
-  | { nodeType: 3 | 8; data: string; nodeValue?: string; parentNode: FakeNode | null; ownerDocument: FakeDoc };
-
-interface FakeDoc {
-  nodeType: 9;
-  defaultView: typeof globalThis;
-  documentElement: FakeEl;
-  head: FakeEl;
-  body: FakeEl;
-  parentNode: null;
-  visibilityState: string;
-  activeElement: FakeEl | null;
-  _listeners: Map<string, Set<(e: unknown) => void>>;
-  createElement(tag: string): FakeEl;
-  createElementNS(ns: string, tag: string): FakeEl;
-  createTextNode(t: string): FakeNode;
-  createComment(t: string): FakeNode;
-  addEventListener(t: string, fn: (e: unknown) => void): void;
-  removeEventListener(t: string, fn: (e: unknown) => void): void;
-  getElementById(id: string): FakeEl | null;
-  querySelectorAll(sel: string): FakeEl[];
-  querySelector(sel: string): FakeEl | null;
-}
-
-function walkEls(node: FakeNode, pred: (el: FakeEl) => boolean, out: FakeEl[] = []): FakeEl[] {
-  if (node.nodeType === 1) {
-    const el = node as FakeEl;
-    if (pred(el)) out.push(el);
-    for (const c of el.childNodes) walkEls(c, pred, out);
-  }
-  return out;
-}
-
-function matchesSimple(el: FakeEl, sel: string): boolean {
-  if (sel.startsWith('.')) return el.className.split(/\s+/).includes(sel.slice(1));
-  if (sel.startsWith('#')) return el.id === sel.slice(1);
-  return el.tagName.toLowerCase() === sel.toLowerCase();
-}
-
-function makeEl(tag: string, doc: FakeDoc): FakeEl {
-  const el: FakeEl = {
-    nodeType: 1,
-    tagName: tag.toUpperCase(),
-    nodeName: tag.toUpperCase(),
-    id: '',
-    className: '',
-    childNodes: [],
-    get children() {
-      return el.childNodes.filter((c): c is FakeEl => c.nodeType === 1);
-    },
-    style: Object.assign({} as Record<string, string>, {
-      setProperty(k: string, v: string) {
-        el.style[k] = v;
-      },
-      removeProperty(k: string) {
-        delete el.style[k];
-      },
-    }),
-    dataset: {},
-    ownerDocument: doc,
-    parentNode: null,
-    offsetParent: {},
-    _attrs: new Map(),
-    _listeners: new Map(),
-    setAttribute(k, v) {
-      el._attrs.set(k, String(v));
-      if (k === 'id') el.id = String(v);
-      if (k === 'class') el.className = String(v);
-    },
-    getAttribute(k) {
-      if (k === 'id') return el.id || null;
-      if (k === 'class') return el.className || null;
-      return el._attrs.get(k) ?? null;
-    },
-    removeAttribute(k) {
-      el._attrs.delete(k);
-      if (k === 'id') el.id = '';
-      if (k === 'class') el.className = '';
-    },
-    hasAttribute(k) {
-      return el._attrs.has(k);
-    },
-    addEventListener(t, fn) {
-      if (!el._listeners.has(t)) el._listeners.set(t, new Set());
-      el._listeners.get(t)!.add(fn);
-    },
-    removeEventListener(t, fn) {
-      el._listeners.get(t)?.delete(fn);
-    },
-    dispatchEvent(ev) {
-      ev.target ??= el;
-      let cur: FakeNode | null = el;
-      while (cur) {
-        ev.currentTarget = cur;
-        const map = (cur as FakeEl)._listeners;
-        if (map) {
-          for (const fn of [...(map.get(ev.type as string) ?? [])]) fn.call(cur, ev);
-        }
-        cur = cur.parentNode;
-      }
-      if (ev.bubbles) {
-        ev.currentTarget = doc;
-        for (const fn of [...(doc._listeners.get(ev.type as string) ?? [])]) fn.call(doc, ev);
-      }
-      return true;
-    },
-    click() {
-      el.dispatchEvent({
-        type: 'click',
-        bubbles: true,
-        cancelable: true,
-        preventDefault() {},
-        stopPropagation() {},
-      });
-    },
-    focus() {
-      doc.activeElement = el;
-    },
-    contains(other) {
-      let c = other;
-      while (c) {
-        if (c === el) return true;
-        c = c.parentNode;
-      }
-      return false;
-    },
-    querySelectorAll(sel) {
-      const parts = sel.split(',').map((s) => s.trim());
-      return walkEls(el, (n) => parts.some((p) => matchesSimple(n, p))).filter((n) => n !== el);
-    },
-    querySelector(sel) {
-      return el.querySelectorAll(sel)[0] ?? null;
-    },
-    appendChild(c) {
-      if (c.parentNode && c.parentNode.nodeType === 1) (c.parentNode as FakeEl).removeChild(c);
-      c.parentNode = el;
-      el.childNodes.push(c);
-      return c;
-    },
-    insertBefore(c, ref) {
-      if (c.parentNode && c.parentNode.nodeType === 1) (c.parentNode as FakeEl).removeChild(c);
-      c.parentNode = el;
-      const i = ref ? el.childNodes.indexOf(ref) : -1;
-      if (i >= 0) el.childNodes.splice(i, 0, c);
-      else el.childNodes.push(c);
-      return c;
-    },
-    removeChild(c) {
-      c.parentNode = null;
-      el.childNodes = el.childNodes.filter((x) => x !== c);
-      return c;
-    },
-    get firstChild() {
-      return el.childNodes[0] ?? null;
-    },
-    get textContent() {
-      return el.childNodes
-        .map((c) =>
-          c.nodeType === 3
-            ? ((c as { nodeType: 3; data: string; nodeValue?: string }).nodeValue ?? (c as { nodeType: 3; data: string }).data)
-            : c.nodeType === 1
-              ? (c as FakeEl).textContent
-              : '',
-        )
-        .join('');
-    },
-    set textContent(v) {
-      el.childNodes = v ? [{ nodeType: 3, data: String(v), parentNode: el, ownerDocument: doc }] : [];
-    },
-  };
-  return el;
-}
-
-function createFakeDoc(): FakeDoc {
-  const doc: FakeDoc = {
-    nodeType: 9,
-    defaultView: globalThis,
-    documentElement: null as unknown as FakeEl,
-    head: null as unknown as FakeEl,
-    body: null as unknown as FakeEl,
-    parentNode: null,
-    visibilityState: 'visible',
-    activeElement: null,
-    _listeners: new Map(),
-    createElement: (t) => makeEl(t, doc),
-    createElementNS: (_ns, t) => makeEl(t, doc),
-    createTextNode: (t) => ({ nodeType: 3, data: String(t), nodeValue: String(t), parentNode: null, ownerDocument: doc }),
-    createComment: (t) => ({ nodeType: 8, data: t, parentNode: null, ownerDocument: doc }),
-    addEventListener(t, fn) {
-      if (!doc._listeners.has(t)) doc._listeners.set(t, new Set());
-      doc._listeners.get(t)!.add(fn);
-    },
-    removeEventListener(t, fn) {
-      doc._listeners.get(t)?.delete(fn);
-    },
-    getElementById(id) {
-      return walkEls(doc.documentElement, (el) => el.id === id)[0] ?? null;
-    },
-    querySelectorAll(sel) {
-      const parts = sel.split(',').map((s) => s.trim());
-      return walkEls(doc.documentElement, (el) => parts.some((p) => matchesSimple(el, p)));
-    },
-    querySelector(sel) {
-      return doc.querySelectorAll(sel)[0] ?? null;
-    },
-  };
-  doc.documentElement = makeEl('html', doc);
-  doc.head = makeEl('head', doc);
-  doc.body = makeEl('body', doc);
-  doc.documentElement.appendChild(doc.head);
-  doc.documentElement.appendChild(doc.body);
-  return doc;
-}
+import { loadingPane, onDemand } from './lazyDialogs';
+import { createFakeDoc, walkEls, type FakeDoc, type FakeEl } from '../test/fakeDom';
 
 let fakeDoc: FakeDoc;
 let root: Root | null = null;
@@ -916,12 +693,109 @@ describe('dialogs loaded on demand', () => {
     const [Inline] = onDemand(async () => {
       await gate;
       throw new Error('offline');
-    });
+    }, loadingPane);
     await render(React.createElement(Inline, { inline: true } as { inline?: boolean }));
     expect(walkEls(fakeDoc.body, (el) => el.getAttribute('aria-label') === 'Loading')).toHaveLength(1);
     await act(async () => release());
     expect(fakeDoc.body.textContent).toContain("Couldn't load");
     expect(buttons('Try again')).toHaveLength(1);
     expect(buttons('Close')).toHaveLength(0);
+  });
+});
+
+describe('Phase 1 UI bug regressions', () => {
+  it('D02-B1: typing the passphrase while the backup file is reading does not drop the file', async () => {
+    let resolveRead!: (v: unknown) => void;
+    vaultCtl.nextRead = new Promise((r) => (resolveRead = r));
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await act(async () =>
+      root!.render(
+        React.createElement(ExportImportDialog, {
+          data: { version: 1, medications: [], doseLogs: [] },
+          onImport: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+    await act(async () => walkEls(fakeDoc.body, (el) => el.getAttribute('role') === 'tab' && el.textContent.trim() === 'Import')[0]!.click());
+    const fileInput = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT' && el.id.endsWith('imp-file'))[0]!;
+    const passInput = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT' && el.id.endsWith('imp-pass'))[0]!;
+    await act(async () => {
+      reactProps(fileInput).onChange({ target: { files: [{ name: 'backup.medvault' }], value: 'x' } });
+      reactProps(passInput).onChange({ target: { value: 'my-passphrase' } });
+    });
+    await act(async () => resolveRead({ file: 'backup.medvault' }));
+    expect(fakeDoc.body.textContent).toContain('backup.medvault');
+    const decryptBtn = buttons('Decrypt and preview')[0]!;
+    expect(decryptBtn.hasAttribute('disabled')).toBe(false);
+  });
+
+  it('D03-B1: dismissing the notification prompt (default) does not report notifications enabled', async () => {
+    pushCtl.state = 'default';
+    pushCtl.enableResult = 'default';
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await act(async () =>
+      root!.render(
+        React.createElement(NotificationSettings, {
+          enabledMedCount: 1,
+          lastSync: null,
+          onStateChange: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+    await act(async () => buttons('Turn on notifications')[0]!.click());
+    expect(fakeDoc.body.textContent).not.toContain('Notifications enabled');
+    expect(fakeDoc.body.textContent).toContain('Notifications are off on this device.');
+  });
+
+  it('D03-B2: editing and restoring the original medication name keeps saved drugInfo on save', async () => {
+    const drugInfo = {
+      genericName: 'Lisinopril',
+      brandNames: ['Zestril'],
+      drugClasses: ['ACE Inhibitor'],
+      sources: [],
+      purpose: 'Lowers blood pressure',
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const initial = {
+      id: 'm1',
+      name: 'Lisinopril',
+      dosage: '10 mg',
+      form: 'Tablet',
+      quantityPerDose: 1,
+      color: '#2563eb',
+      schedule: { preset: 'daily' as const, useSpecificTimes: true, times: ['08:00'], startDate: '2026-01-01' },
+      notificationsEnabled: true,
+      drugInfo,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const onSave = vi.fn();
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await act(async () =>
+      root!.render(
+        React.createElement(MedForm, {
+          initial,
+          logs: [],
+          existingCount: 1,
+          onSave,
+          onClose: () => {},
+        }),
+      ),
+    );
+    const nameInput = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT' && el.getAttribute('role') === 'combobox')[0]!;
+    await act(async () => {
+      reactProps(nameInput).onChange({ target: { value: 'Lisinopri' } });
+    });
+    await act(async () => {
+      reactProps(nameInput).onChange({ target: { value: 'Lisinopril' } });
+    });
+    const form = walkEls(fakeDoc.body, (el) => el.tagName === 'FORM')[0]!;
+    await act(async () => {
+      reactProps(form).onSubmit({ preventDefault() {} });
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0].drugInfo).toEqual(drugInfo);
   });
 });

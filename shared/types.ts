@@ -8,10 +8,18 @@ export type RepeatUnit = 'day' | 'week';
 /** The repeat rule part of a schedule: which days and times doses fall on. */
 export interface ScheduleRule {
   preset: FrequencyPreset;
+  /**
+   * When false, the preset's default times are used (see DEFAULT_TIMES).
+   * When true, `times` holds the user's chosen times.
+   */
   useSpecificTimes: boolean;
+  /** Dose times in 24h local "HH:MM", sorted ascending. Always populated. */
   times: string[];
+  /** Custom only: repeat every `interval` units (>= 1). */
   interval?: number;
+  /** Custom only. */
   unit?: RepeatUnit;
+  /** Custom + unit 'week' only: weekdays 0 (Sun) .. 6 (Sat). */
   weekdays?: number[];
   /**
    * Local "YYYY-MM-DD" the every-N-day/week rhythm counts from, when it differs from the
@@ -26,27 +34,11 @@ export interface PastScheduleRule extends ScheduleRule {
   until: string;
 }
 
-export interface Schedule {
-  preset: FrequencyPreset;
-  /**
-   * When false, the preset's default times are used (see DEFAULT_TIMES).
-   * When true, `times` holds the user's chosen times.
-   */
-  useSpecificTimes: boolean;
-  /** Dose times in 24h local "HH:MM", sorted ascending. Always populated. */
-  times: string[];
-  /** Custom only: repeat every `interval` units (>= 1). */
-  interval?: number;
-  /** Custom only. */
-  unit?: RepeatUnit;
-  /** Custom + unit 'week' only: weekdays 0 (Sun) .. 6 (Sat). */
-  weekdays?: number[];
+export interface Schedule extends ScheduleRule {
   /** First day of the schedule, local "YYYY-MM-DD". Anchors every-N-day/week rules. */
   startDate: string;
   /** Optional last day (inclusive), local "YYYY-MM-DD". */
   endDate?: string;
-  /** See ScheduleRule.rhythmStart. */
-  rhythmStart?: string;
   /**
    * Rules used before the current one, oldest first (ascending `until`). Editing a schedule keeps
    * the old rule for the doses before the edit, so past logs and adherence stay as they were.

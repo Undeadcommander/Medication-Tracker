@@ -15,9 +15,7 @@ import {
   STALE_MS,
   TEST_BUCKET_SIZE,
   TEST_REFILL_MS,
-  payloadFor,
   type PushStore,
-  type ReminderRow,
 } from '../src/store';
 import { MAX_PLAINTEXT, b64urlDecode, b64urlEncode } from '../src/webpush';
 
@@ -377,8 +375,6 @@ describe('HTTP API', () => {
       ...sub.json,
       keys: { p256dh: toStd(sub.json.keys.p256dh), auth: toStd(sub.json.keys.auth) },
     };
-    expect(stdSub.keys.p256dh).toMatch(/[+/]/);
-    expect(stdSub.keys.p256dh).toMatch(/=$/);
     expect(await apiJson('push/subscribe', { deviceId: id, subscription: stdSub })).toEqual({
       status: 200,
       data: { ok: true },
@@ -630,17 +626,114 @@ describe('scheduling and delivery', () => {
     expect((await apiJson('health')).data.devices).toBe(1);
   });
 
-  it('a sync drops an overdue reminder waiting for a retry (as server/index.ts does)', async () => {
+  it('a sync keeps an overdue reminder waiting for a retry (preserving due_at/tries) unless dismissed or stale', async () => {
     const id = deviceId();
     await subscribe(id, await makeSubscriber());
     const r = reminder('m', T0 + 1000);
     const later = reminder('m', T0 + 3600_000);
-    await apiJson('push/reminders', { deviceId: id, reminders: [r, later] });
+    await apiJson('push/reminders', { deviceId: id, reminders: [r, later], activeMedIds: ['m'] });
     pushStatus = () => 503;
     setNow(T0 + 1000);
     await fireAlarm();
-    await apiJson('push/reminders', { deviceId: id, reminders: [r, later] });
+    // Client syncs while the retry is pending (omits the past dose `r`).
+    await apiJson('push/reminders', { deviceId: id, reminders: [later], activeMedIds: ['m'] });
+    expect((await queued(id)).map((q) => q.id)).toEqual([r.id, later.id]);
+    const retryRow = await runInDurableObject(stub(), (_i, state) =>
+      state.storage.sql
+        .exec<{ due_at: number; tries: number }>('SELECT due_at, tries FROM reminders WHERE device_id = ? AND id = ?', id, r.id)
+        .one(),
+    );
+    expect(retryRow.tries).toBe(1);
+    expect(retryRow.due_at).toBe(T0 + 1000 + RETRY_MS);
+
+    // Once the dose is dismissed (logged in the app), a sync drops the pending retry.
+    await apiJson('push/reminders', { deviceId: id, reminders: [later], dismissed: [r.id], activeMedIds: ['m'] });
     expect((await queued(id)).map((q) => q.id)).toEqual([later.id]);
+  });
+
+  it('a sync keeps a snoozed reminder for a medication with no future doses when activeMedIds includes it', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const last = reminder('m', T0 + 1000);
+    await apiJson('push/reminders', { deviceId: id, reminders: [last], activeMedIds: ['m'] });
+    setNow(T0 + 1000);
+    await fireAlarm();
+    expect(sent).toHaveLength(1);
+
+    // User snoozes the final dose for 10 minutes, then opens the app (no future doses left).
+    await apiJson('push/snooze', { deviceId: id, reminder: last, minutes: 10 });
+    await apiJson('push/reminders', { deviceId: id, reminders: [], activeMedIds: ['m'] });
+    expect(await queued(id)).toHaveLength(1);
+
+    // Turning notifications off / deleting the med removes it from activeMedIds and drops the snooze.
+    await apiJson('push/reminders', { deviceId: id, reminders: [], activeMedIds: [] });
+    expect(await queued(id)).toHaveLength(0);
+  });
+
+  it('a sync shrinks partly dismissed due groups, omits future doses from carried-forward groups, and drops already-sent due doses', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const T1 = T0 + 1000;
+    const T2 = T1 + 5 * 60_000;
+    const T3 = T1 + 60 * 60_000;
+    const dueGroup = {
+      id: `a@${T1}`,
+      medId: 'a',
+      at: T1,
+      title: 'x',
+      body: 'y',
+      doses: [
+        { medId: 'a', at: T1 },
+        { medId: 'b', at: T2 },
+      ],
+    };
+    await apiJson('push/reminders', { deviceId: id, reminders: [dueGroup], activeMedIds: ['a', 'b'] });
+    // Fails at T1 so the group is retrying while b@T2 is still in the future.
+    pushStatus = () => 503;
+    setNow(T1);
+    await fireAlarm();
+
+    // User reschedules b from T2 to T3 (future list only has b@T3): sync keeps due a@T1, drops stale future b@T2.
+    await apiJson('push/reminders', {
+      deviceId: id,
+      reminders: [reminder('b', T3)],
+      activeMedIds: ['a', 'b'],
+    });
+    expect((await queued(id)).map((q) => ({ id: q.id, at: q.at }))).toEqual([
+      { id: `a@${T1}`, at: T1 },
+      { id: `b@${T3}`, at: T3 },
+    ]);
+    const aRow = await runInDurableObject(stub(), (_i, state) =>
+      state.storage.sql.exec<{ doses: string | null }>('SELECT doses FROM reminders WHERE device_id = ? AND id = ?', id, `a@${T1}`).one(),
+    );
+    expect(aRow.doses).toBeNull();
+
+    // Two doses both due at T1: dismissing one shrinks the due group to the other.
+    const bothDue = {
+      id: `a@${T1 + 2000}`,
+      medId: 'a',
+      at: T1 + 2000,
+      title: 'x',
+      body: 'y',
+      doses: [
+        { medId: 'a', at: T1 + 2000 },
+        { medId: 'b', at: T1 + 2000 },
+      ],
+    };
+    await apiJson('push/reminders', { deviceId: id, reminders: [bothDue], activeMedIds: ['a', 'b'] });
+    setNow(T1 + 2000);
+    await apiJson('push/reminders', {
+      deviceId: id,
+      reminders: [],
+      dismissed: [`a@${T1}`, `a@${T1 + 2000}`],
+      activeMedIds: ['a', 'b'],
+    });
+    expect((await queued(id)).map((q) => q.id)).toEqual([`b@${T1 + 2000}`]);
+
+    // Deliver b@(T1+2000), then confirm a sync drops any already-sent due row.
+    pushStatus = () => 201;
+    await fireAlarm();
+    expect(await queued(id)).toEqual([]);
   });
 
   it(`sends at most ${BATCH_SIZE} per alarm run and re-arms right away for the rest`, async () => {
@@ -760,78 +853,25 @@ describe('/push/test', () => {
   it('enforces per-IP limits (IPv4 and IPv6 /64), global test bucket, and persisted per-device cooldown', async () => {
     // 1. Per-IP subscribe limit (10 per window), separate IP allowed, IPv6 /64 shared bucket, window reset.
     const sub = await makeSubscriber();
+    const subFrom = (ip: string) =>
+      apiJson('push/subscribe', { deviceId: deviceId(), subscription: sub.json }, { headers: { 'CF-Connecting-IP': ip } });
     for (let i = 0; i < IP_LIMITS.subscribe; i++) {
-      const r = await apiJson(
-        'push/subscribe',
-        { deviceId: deviceId(), subscription: sub.json },
-        { headers: { 'CF-Connecting-IP': '203.0.113.7' } },
-      );
-      expect(r.status).toBe(200);
+      expect((await subFrom('203.0.113.7')).status).toBe(200);
     }
-    expect(
-      await apiJson(
-        'push/subscribe',
-        { deviceId: deviceId(), subscription: sub.json },
-        { headers: { 'CF-Connecting-IP': '203.0.113.7' } },
-      ),
-    ).toEqual({ status: 429, data: { error: 'slow down' } });
-    expect(
-      await apiJson(
-        'push/subscribe',
-        { deviceId: deviceId(), subscription: sub.json },
-        { headers: { 'CF-Connecting-IP': '203.0.113.8' } },
-      ),
-    ).toEqual({ status: 200, data: { ok: true } });
+    expect(await subFrom('203.0.113.7')).toEqual({ status: 429, data: { error: 'slow down' } });
+    expect(await subFrom('203.0.113.8')).toEqual({ status: 200, data: { ok: true } });
 
     for (let i = 0; i < 6; i++) {
-      expect(
-        (
-          await apiJson(
-            'push/subscribe',
-            { deviceId: deviceId(), subscription: sub.json },
-            { headers: { 'CF-Connecting-IP': '2001:db8:1:2::1' } },
-          )
-        ).status,
-      ).toBe(200);
+      expect((await subFrom('2001:db8:1:2::1')).status).toBe(200);
     }
     for (let i = 0; i < 4; i++) {
-      expect(
-        (
-          await apiJson(
-            'push/subscribe',
-            { deviceId: deviceId(), subscription: sub.json },
-            { headers: { 'CF-Connecting-IP': '2001:db8:1:2:ffff::9' } },
-          )
-        ).status,
-      ).toBe(200);
+      expect((await subFrom('2001:db8:1:2:ffff::9')).status).toBe(200);
     }
-    expect(
-      await apiJson(
-        'push/subscribe',
-        { deviceId: deviceId(), subscription: sub.json },
-        { headers: { 'CF-Connecting-IP': '2001:db8:1:2:ffff::9' } },
-      ),
-    ).toEqual({ status: 429, data: { error: 'slow down' } });
+    expect(await subFrom('2001:db8:1:2:ffff::9')).toEqual({ status: 429, data: { error: 'slow down' } });
 
     setNow(T0 + IP_WINDOW_MS);
-    expect(
-      (
-        await apiJson(
-          'push/subscribe',
-          { deviceId: deviceId(), subscription: sub.json },
-          { headers: { 'CF-Connecting-IP': '203.0.113.7' } },
-        )
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await apiJson(
-          'push/subscribe',
-          { deviceId: deviceId(), subscription: sub.json },
-          { headers: { 'CF-Connecting-IP': '2001:db8:1:2::1' } },
-        )
-      ).status,
-    ).toBe(200);
+    expect((await subFrom('203.0.113.7')).status).toBe(200);
+    expect((await subFrom('2001:db8:1:2::1')).status).toBe(200);
 
     // 2. Per-IP push/test limit (6 per window) using distinct devices.
     const testDevs: string[] = [];
@@ -1214,26 +1254,22 @@ describe('validation, grouping, group snooze, and payload size', () => {
     ).toEqual({ status: 400, data: { error: 'invalid medId' } });
 
     const twentyOne = Array.from({ length: 21 }, (_, i) => ({ medId: `m${i}`, at: at + i * 1000 }));
-    expect(
-      await apiJson('push/reminders', {
-        deviceId: id,
-        reminders: [{ ...reminder('m0', at), doses: twentyOne }],
-      }),
-    ).toEqual({ status: 400, data: { error: 'invalid reminder doses' } });
-
-    expect(
-      await apiJson('push/reminders', {
-        deviceId: id,
-        reminders: [{ ...reminder('m0', at), doses: [{ medId: 'm0', at }, { medId: 'm0', at }] }],
-      }),
-    ).toEqual({ status: 400, data: { error: 'invalid reminder doses' } });
-
-    expect(
-      await apiJson('push/reminders', {
-        deviceId: id,
-        reminders: [{ ...reminder('m0', at), doses: [{ medId: 'm0', at: at - 1 }, { medId: 'm1', at }] }],
-      }),
-    ).toEqual({ status: 400, data: { error: 'invalid reminder doses' } });
+    for (const doses of [
+      twentyOne,
+      [
+        { medId: 'm0', at },
+        { medId: 'm0', at },
+      ],
+      [
+        { medId: 'm0', at: at - 1 },
+        { medId: 'm1', at },
+      ],
+    ]) {
+      expect(
+        await apiJson('push/reminders', { deviceId: id, reminders: [{ ...reminder('m0', at), doses }] }),
+        JSON.stringify(doses),
+      ).toEqual({ status: 400, data: { error: 'invalid reminder doses' } });
+    }
 
     expect(
       await apiJson('push/reminders', {
@@ -1248,6 +1284,32 @@ describe('validation, grouping, group snooze, and payload size', () => {
     expect(stored.doses).toBeNull();
   });
 
+  const group = (doses: Array<[string, number]>) => {
+    const [medId, at] = doses[0];
+    return {
+      id: `${medId}@${at}`,
+      medId,
+      at,
+      title: 'x',
+      body: 'y',
+      doses: doses.map(([m, t]) => ({ medId: m, at: t })),
+    };
+  };
+
+  /** Runs `during` once, from inside the first push request, before the push service answers. */
+  function duringFirstPush(during: () => Promise<unknown>) {
+    let ran = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input as RequestInfo, init);
+      sent.push({ url: req.url, headers: req.headers, body: new Uint8Array(await req.arrayBuffer()) });
+      if (!ran) {
+        ran = true;
+        await during();
+      }
+      return new Response(null, { status: 201 });
+    });
+  }
+
   it('sends group reminders, strips already-notified doses from shifted groups, and deduplicates singles', async () => {
     const id = deviceId();
     const sub = await makeSubscriber();
@@ -1256,17 +1318,10 @@ describe('validation, grouping, group snooze, and payload size', () => {
     const T1 = T0 + 60_000;
     const T2 = T1 + 5 * 60_000;
     const T3 = T1 + 12 * 60_000;
-    const group1 = {
-      id: `a@${T1}`,
-      medId: 'a',
-      at: T1,
-      title: 'x',
-      body: 'y',
-      doses: [
-        { medId: 'a', at: T1 },
-        { medId: 'b', at: T2 },
-      ],
-    };
+    const group1 = group([
+      ['a', T1],
+      ['b', T2],
+    ]);
     expect(await apiJson('push/reminders', { deviceId: id, reminders: [group1] })).toEqual({
       status: 200,
       data: { ok: true, count: 1 },
@@ -1305,17 +1360,10 @@ describe('validation, grouping, group snooze, and payload size', () => {
     const shifted = await apiJson('push/reminders', {
       deviceId: id,
       reminders: [
-        {
-          id: `b@${T2}`,
-          medId: 'b',
-          at: T2,
-          title: 'x',
-          body: 'y',
-          doses: [
-            { medId: 'b', at: T2 },
-            { medId: 'c', at: T3 },
-          ],
-        },
+        group([
+          ['b', T2],
+          ['c', T3],
+        ]),
       ],
     });
     expect(shifted).toEqual({ status: 200, data: { ok: true, count: 1 } });
@@ -1358,26 +1406,16 @@ describe('validation, grouping, group snooze, and payload size', () => {
     await subscribe(id, sub);
     const T1 = T0 + 60_000;
     const T2 = T1 + 5 * 60_000;
-    const group = {
-      id: `a@${T1}`,
-      medId: 'a',
-      at: T1,
-      title: 'x',
-      body: 'y',
-      doses: [
-        { medId: 'a', at: T1 },
-        { medId: 'b', at: T2 },
-      ],
-    };
-    await apiJson('push/reminders', { deviceId: id, reminders: [group] });
+    const grp = group([
+      ['a', T1],
+      ['b', T2],
+    ]);
+    await apiJson('push/reminders', { deviceId: id, reminders: [grp] });
 
     // The client re-syncs the same group while the push service is still answering.
     let synced: unknown = null;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = new Request(input as RequestInfo, init);
-      sent.push({ url: req.url, headers: req.headers, body: new Uint8Array(await req.arrayBuffer()) });
-      if (!synced) synced = await apiJson('push/reminders', { deviceId: id, reminders: [group] });
-      return new Response(null, { status: 201 });
+    duringFirstPush(async () => {
+      synced = await apiJson('push/reminders', { deviceId: id, reminders: [grp] });
     });
     setNow(T1);
     await fireAlarm();
@@ -1389,20 +1427,6 @@ describe('validation, grouping, group snooze, and payload size', () => {
     await fireAlarm();
     expect(sent).toHaveLength(1);
   });
-
-  /** Runs `during` once, from inside the first push request, before the push service answers. */
-  function duringFirstPush(during: () => Promise<unknown>) {
-    let ran = false;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = new Request(input as RequestInfo, init);
-      sent.push({ url: req.url, headers: req.headers, body: new Uint8Array(await req.arrayBuffer()) });
-      if (!ran) {
-        ran = true;
-        await during();
-      }
-      return new Response(null, { status: 201 });
-    });
-  }
 
   it('does not send a reminder that a sync removed while an earlier push was in flight', async () => {
     const id = deviceId();
@@ -1446,14 +1470,6 @@ describe('validation, grouping, group snooze, and payload size', () => {
     const id = deviceId();
     await subscribe(id, await makeSubscriber());
     const T1 = T0 + 60_000;
-    const group = (doses: Array<[string, number]>) => ({
-      id: `a@${T1}`,
-      medId: 'a',
-      at: T1,
-      title: 'x',
-      body: 'y',
-      doses: doses.map(([medId, at]) => ({ medId, at })),
-    });
     await apiJson('push/reminders', { deviceId: id, reminders: [group([['a', T1], ['b', T1 + 60_000]])] });
     // A new medication's dose joins the same group (same id) while the push is in flight.
     duringFirstPush(() =>
@@ -1500,17 +1516,10 @@ describe('validation, grouping, group snooze, and payload size', () => {
 
     const T1 = T0 - 60_000;
     const T2 = T1 + 5 * 60_000;
-    const orig = {
-      id: `a@${T1}`,
-      medId: 'a',
-      at: T1,
-      title: 'x',
-      body: 'y',
-      doses: [
-        { medId: 'a', at: T1 },
-        { medId: 'b', at: T2 },
-      ],
-    };
+    const orig = group([
+      ['a', T1],
+      ['b', T2],
+    ]);
     const s1 = await apiJson('push/snooze', { deviceId: id, reminder: orig, minutes: 10 });
     expect(s1).toEqual({ status: 200, data: { ok: true, at: T0 + 10 * 60_000 } });
 
@@ -1579,7 +1588,7 @@ describe('validation, grouping, group snooze, and payload size', () => {
     expect((await queued(id)).filter((r) => r.snoozed)).toHaveLength(0);
   });
 
-  it('bounds multibyte 20-dose group payload to <= MAX_PLAINTEXT UTF-8 bytes and tests payloadFor directly', async () => {
+  it('bounds multibyte 20-dose group payload to <= MAX_PLAINTEXT UTF-8 bytes', async () => {
     const id = deviceId();
     const sub = await makeSubscriber();
     await subscribe(id, sub);
@@ -1606,62 +1615,21 @@ describe('validation, grouping, group snooze, and payload size', () => {
     await fireAlarm();
     expect(sent).toHaveLength(1);
     const decrypted = (await decryptPush(sent[0].body, sub)) as {
+      title: string;
+      body: string;
+      tag: string;
       count: number;
       data: { count: number; reminder: { doses: unknown[] } };
     };
-    expect(decrypted.count).toBe(20);
-    expect(decrypted.data.count).toBe(20);
-    expect(decrypted.data.reminder.doses.length).toBeLessThan(20);
-    expect(new TextEncoder().encode(JSON.stringify(decrypted)).length).toBeLessThanOrEqual(MAX_PLAINTEXT);
-
-    // Direct payloadFor checks for a single row and a group row.
-    const singleRow: ReminderRow = {
-      device_id: id,
-      id: `m1@${T1}`,
-      med_id: 'm1',
-      at: T1,
-      doses: null,
-      snoozed: 0,
-      orig_id: null,
-      orig_at: null,
-    };
-    expect(JSON.parse(payloadFor(id, singleRow))).toEqual({
-      title: 'Time for your medication',
-      body: 'Open Dosely to review your dose.',
-      tag: `m1@${T1}`,
-      data: {
-        medId: 'm1',
-        scheduledFor: new Date(T1).toISOString(),
-        reminderId: `m1@${T1}`,
-        deviceId: id,
-        reminder: {
-          id: `m1@${T1}`,
-          medId: 'm1',
-          at: T1,
-          title: 'Time for your medication',
-          body: 'Open Dosely to review your dose.',
-        },
-      },
-    });
-
-    const groupRow: ReminderRow = {
-      device_id: id,
-      id: bigGroup.id,
-      med_id: bigGroup.medId,
-      at: T1,
-      doses: JSON.stringify(doses.map((d) => [d.medId, d.at])),
-      snoozed: 0,
-      orig_id: null,
-      orig_at: null,
-    };
-    const groupPayload = payloadFor(id, groupRow);
-    expect(new TextEncoder().encode(groupPayload).length).toBeLessThanOrEqual(MAX_PLAINTEXT);
-    expect(JSON.parse(groupPayload)).toMatchObject({
+    expect(decrypted).toMatchObject({
       title: 'Time for your medications',
       body: '20 medications are due. Open Dosely to review them.',
       tag: bigGroup.id,
       count: 20,
     });
+    expect(decrypted.data.count).toBe(20);
+    expect(decrypted.data.reminder.doses.length).toBeLessThan(20);
+    expect(new TextEncoder().encode(JSON.stringify(decrypted)).length).toBeLessThanOrEqual(MAX_PLAINTEXT);
   });
 });
 

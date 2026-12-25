@@ -228,4 +228,33 @@ describe('local reminder catch-up', () => {
     expect(listeners.focus?.length).toBe(1);
     expect(listeners.visibilitychange?.length).toBe(1);
   });
+
+  it('D07-B1: keeps and claims pending takes when localStorage.setItem fails with quota error', async () => {
+    // Seed a stale item in localStorage, then simulate quota full on setItem.
+    const staleAt = new Date(at(7, 0)).toISOString();
+    store.set('medtracker.pendingTakes', JSON.stringify([{ medId: 'a', scheduledFor: staleAt, at: NOW - 1000 }]));
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: (k: string) => void store.delete(k),
+    });
+
+    const { queuePendingTake, claimPendingTakes, pendingTakeCount } = await load();
+    const freshAt = new Date(at(8, 30)).toISOString();
+    await queuePendingTake('b', freshAt);
+    expect(pendingTakeCount()).toBe(2);
+
+    // Claim only 'b'; 'a' remains and 'b' is not resurrected on subsequent reads.
+    const claimedB = await claimPendingTakes((t) => t.medId === 'b');
+    expect(claimedB).toHaveLength(1);
+    expect(claimedB[0].scheduledFor).toBe(freshAt);
+    expect(pendingTakeCount()).toBe(1);
+
+    // Claiming 'a' now empties pending takes and removes the key.
+    const claimedA = await claimPendingTakes((t) => t.medId === 'a');
+    expect(claimedA).toHaveLength(1);
+    expect(pendingTakeCount()).toBe(0);
+  });
 });

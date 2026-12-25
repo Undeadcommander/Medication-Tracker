@@ -13,116 +13,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../lib/avatarCache', () => mocks);
 
 import { Avatar } from './AccountMenu';
+import { createFakeDoc, walkEls as findAll, type FakeEl } from '../test/fakeDom';
 
-interface FakeNode {
-  nodeType: number;
-  tagName?: string;
-  nodeName: string;
-  nodeValue?: string;
-  className?: string;
-  ownerDocument: unknown;
-  parentNode: FakeNode | null;
-  childNodes: FakeNode[];
-  firstChild?: FakeNode | null;
-  style?: Record<string, string>;
-  attrs?: Map<string, string>;
-  listeners?: Map<string, Set<(e: unknown) => void>>;
-  setAttribute?: (k: string, v: string) => void;
-  getAttribute?: (k: string) => string | null;
-  removeAttribute?: (k: string) => void;
-  appendChild?: (c: FakeNode) => FakeNode;
-  insertBefore?: (c: FakeNode, ref: FakeNode | null) => FakeNode;
-  removeChild?: (c: FakeNode) => FakeNode;
-  addEventListener?: (t: string, fn: (e: unknown) => void) => void;
-  removeEventListener?: (t: string, fn: (e: unknown) => void) => void;
-  fire?: (type: string) => void;
-  textContent?: string;
-}
-
-function installDom() {
-  const makeEl = (tag: string, doc: unknown): FakeNode => {
-    const attrs = new Map<string, string>();
-    const listeners = new Map<string, Set<(e: unknown) => void>>();
-    const el: FakeNode = {
-      nodeType: 1,
-      tagName: tag.toUpperCase(),
-      nodeName: tag.toUpperCase(),
-      className: '',
-      ownerDocument: doc,
-      parentNode: null,
-      childNodes: [],
-      style: {},
-      attrs,
-      listeners,
-      get firstChild() {
-        return this.childNodes[0] ?? null;
-      },
-      get textContent(): string {
-        return this.childNodes.map((c) => (c.nodeType === 3 ? (c.nodeValue ?? '') : (c.textContent ?? ''))).join('');
-      },
-      set textContent(v: string) {
-        this.childNodes = v
-          ? [{ nodeType: 3, nodeName: '#text', nodeValue: v, ownerDocument: doc, parentNode: this, childNodes: [] }]
-          : [];
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-        if (k === 'class') this.className = String(v);
-      },
-      getAttribute(k) {
-        if (k === 'class') return this.className || null;
-        return attrs.get(k) ?? null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-        if (k === 'class') this.className = '';
-      },
-      appendChild(c) {
-        c.parentNode = this;
-        this.childNodes.push(c);
-        return c;
-      },
-      insertBefore(c, ref) {
-        c.parentNode = this;
-        const idx = ref ? this.childNodes.indexOf(ref) : -1;
-        if (idx >= 0) this.childNodes.splice(idx, 0, c);
-        else this.childNodes.push(c);
-        return c;
-      },
-      removeChild(c) {
-        const idx = this.childNodes.indexOf(c);
-        if (idx >= 0) this.childNodes.splice(idx, 1);
-        c.parentNode = null;
-        return c;
-      },
-      addEventListener(t, fn) {
-        let set = listeners.get(t);
-        if (!set) listeners.set(t, (set = new Set()));
-        set.add(fn);
-      },
-      removeEventListener(t, fn) {
-        listeners.get(t)?.delete(fn);
-      },
-      fire(type) {
-        const ev = { type, target: this, currentTarget: this, bubbles: false, cancelable: false, preventDefault() {}, stopPropagation() {} };
-        for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
-      },
-    };
-    return el;
-  };
-
-  const doc: Record<string, unknown> = {
-    nodeType: 9,
-    createElement: (tag: string) => makeEl(tag, doc),
-    createTextNode: (t: string): FakeNode => ({ nodeType: 3, nodeName: '#text', nodeValue: t, ownerDocument: doc, parentNode: null, childNodes: [] }),
-    createComment: (t: string): FakeNode => ({ nodeType: 8, nodeName: '#comment', nodeValue: t, ownerDocument: doc, parentNode: null, childNodes: [] }),
-    addEventListener() {},
-    removeEventListener() {},
-    activeElement: null,
-  };
-  doc.documentElement = makeEl('html', doc);
-  doc.body = makeEl('body', doc);
-
+function installDom(): FakeEl {
+  const doc = createFakeDoc();
   class FakeIFrame {}
   const win = {
     document: doc,
@@ -130,27 +24,18 @@ function installDom() {
     addEventListener() {},
     removeEventListener() {},
   };
-  doc.defaultView = win;
+  doc.defaultView = win as unknown as typeof globalThis;
 
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('HTMLIFrameElement', FakeIFrame);
   vi.stubGlobal('window', win);
   vi.stubGlobal('document', doc);
 
-  return makeEl('div', doc);
+  return doc.createElement('div');
 }
 
-function findAll(root: FakeNode, pred: (n: FakeNode) => boolean): FakeNode[] {
-  const out: FakeNode[] = [];
-  const walk = (n: FakeNode) => {
-    if (pred(n)) out.push(n);
-    for (const c of n.childNodes) walk(c);
-  };
-  walk(root);
-  return out;
-}
-
-const hasClass = (n: FakeNode, cls: string) => (n.className ?? '').split(/\s+/).includes(cls);
+const hasClass = (n: FakeEl, cls: string) => n.className.split(/\s+/).includes(cls);
+const fire = (el: FakeEl, type: string) => el.dispatchEvent({ type, bubbles: false, cancelable: false });
 
 const USER: User = {
   id: 'firebase:u1',
@@ -160,7 +45,7 @@ const USER: User = {
   picture: 'https://lh3.googleusercontent.com/a/photo1=s128-c',
 };
 
-let container: FakeNode;
+let container: FakeEl;
 let root: Root;
 
 beforeEach(() => {
@@ -188,7 +73,9 @@ describe('Avatar', () => {
     expect(findAll(container, (n) => hasClass(n, 'avatar-fallback'))).toHaveLength(0);
 
     // Corrupt cached data URL clears cache and falls back to the remote URL with initials underneath.
-    act(() => imgs[0].fire?.('error'));
+    act(() => {
+      fire(imgs[0], 'error');
+    });
     expect(mocks.clearCachedAvatar).toHaveBeenCalledTimes(1);
     const remotes = findAll(container, (n) => n.tagName === 'IMG' && hasClass(n, 'avatar-remote'));
     expect(remotes).toHaveLength(1);
@@ -203,13 +90,17 @@ describe('Avatar', () => {
     const img = findAll(container, (n) => n.tagName === 'IMG' && hasClass(n, 'avatar-remote'))[0];
     expect(hasClass(img, 'loaded')).toBe(false);
 
-    act(() => img.fire?.('load'));
+    act(() => {
+      fire(img, 'load');
+    });
     expect(hasClass(img, 'loaded')).toBe(true);
     expect(findAll(container, (n) => hasClass(n, 'avatar-fallback'))).toHaveLength(0);
     expect(mocks.warmCachedAvatar).toHaveBeenCalledWith(USER.id, USER.picture);
 
     // Remote error evicts the broken URL from SW cache and shows initials fallback.
-    act(() => img.fire?.('error'));
+    act(() => {
+      fire(img, 'error');
+    });
     expect(mocks.evictAvatarSwEntry).toHaveBeenCalledWith(USER.picture);
     expect(findAll(container, (n) => n.tagName === 'IMG')).toHaveLength(0);
     expect(findAll(container, (n) => hasClass(n, 'avatar-fallback'))[0]?.textContent).toBe('AM');

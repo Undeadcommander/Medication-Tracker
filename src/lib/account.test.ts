@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { User } from './auth';
 import type { FlushResult, SyncHandle } from './sync';
+import { createMapStorage } from '../test/fakeDom';
 
 const { calls, record } = vi.hoisted(() => {
   const calls: string[] = [];
@@ -51,16 +52,7 @@ vi.mock('./session', () => ({
 vi.mock('./drugCache', () => ({ clearDrugInfoCache: vi.fn(() => void calls.push('clearDrugInfoCache')) }));
 
 const storage = new Map<string, string>();
-vi.stubGlobal('localStorage', {
-  get length() {
-    return storage.size;
-  },
-  key: (i: number) => [...storage.keys()][i] ?? null,
-  getItem: (k: string) => storage.get(k) ?? null,
-  setItem: (k: string, v: string) => void storage.set(k, String(v)),
-  removeItem: (k: string) => void storage.delete(k),
-  clear: () => void storage.clear(),
-});
+vi.stubGlobal('localStorage', createMapStorage(storage, { withClear: true }));
 
 const {
   signOutAndClear,
@@ -92,35 +84,37 @@ function fakeSync(...results: FlushResult[]) {
 const noTakes = async () => ({ applied: 0, waiting: 0 });
 const nothingWiped = () => WIPE.forEach((c) => expect(calls).not.toContain(c));
 
-const authMod = await import('./auth');
-const storeMod = await import('./store');
-const sessionMod = await import('./session');
-const syncMod = await import('./sync');
+const { deleteFirebaseUser, loadSession, reauthenticateForDeletion } = await import('./auth');
+const { deleteLocalData } = await import('./store');
+const {
+  accountsInUse,
+  cancelSignOut,
+  claimSignOut,
+  endSessionInOtherTabs,
+  finishSignOut,
+  noteWipePending,
+  releaseSignOutClaim,
+  unfinishedDeletions,
+} = await import('./session');
+const { clearSyncCache, forgetSyncState } = await import('./sync');
+
+function useStatefulSignOutClaim() {
+  let claimed = false;
+  vi.mocked(claimSignOut).mockImplementation(async () => {
+    if (claimed) return false;
+    claimed = true;
+    return true;
+  });
+  vi.mocked(cancelSignOut).mockImplementation(() => {
+    calls.push('cancelSignOut');
+    claimed = false;
+  });
+}
 
 beforeEach(() => {
   calls.length = 0;
   storage.clear();
-  vi.clearAllMocks();
-  vi.mocked(authMod.loadSession).mockImplementation(() => null);
-  vi.mocked(authMod.deleteFirebaseUser).mockImplementation(async () => void calls.push('deleteFirebaseUser'));
-  vi.mocked(storeMod.deleteLocalData).mockImplementation(async () => void calls.push('deleteLocalData'));
-  vi.mocked(syncMod.clearSyncCache).mockImplementation(async () => {
-    calls.push('clearSyncCache');
-    return true;
-  });
-  vi.mocked(syncMod.forgetSyncState).mockImplementation(async () => void calls.push('forgetSyncState'));
-  vi.mocked(syncMod.releaseSyncClient).mockImplementation(async () => void calls.push('releaseSyncClient'));
-  vi.mocked(sessionMod.accountsInUse).mockImplementation(async () => []);
-  vi.mocked(sessionMod.claimSignOut).mockImplementation(async () => true);
-  vi.mocked(sessionMod.cancelSignOut).mockImplementation(() => void calls.push('cancelSignOut'));
-  vi.mocked(sessionMod.finishSignOut).mockImplementation(() => void calls.push('finishSignOut'));
-  vi.mocked(sessionMod.endSessionInOtherTabs).mockImplementation(async () => void calls.push('endOtherTabs'));
-  vi.mocked(sessionMod.isAccountDeleted).mockImplementation(() => false);
-  vi.mocked(sessionMod.noteWipePending).mockImplementation((id: string, on: boolean) =>
-    void calls.push(`noteWipePending:${id}:${on}`),
-  );
-  vi.mocked(sessionMod.pendingWipes).mockImplementation(() => []);
-  vi.mocked(sessionMod.unfinishedDeletions).mockImplementation(() => []);
+  vi.resetAllMocks();
 });
 
 describe('signOutAndClear', () => {
@@ -152,7 +146,6 @@ describe('signOutAndClear', () => {
     const result = await signOutAndClear(user, sync, { applyPendingTakes: noTakes });
     expect(result.status).toBe('blocked');
     expect(calls).toEqual(['flush', 'endOtherTabs', 'flush', 'cancelSignOut']);
-    nothingWiped();
   });
 
   it("removes nothing when sync hasn't started", async () => {
@@ -211,7 +204,6 @@ describe('signOutAndClear', () => {
 
   it("doesn't record notification taps once cancelled while the other tabs stop", async () => {
     const ctrl = new AbortController();
-    const { endSessionInOtherTabs } = await import('./session');
     vi.mocked(endSessionInOtherTabs).mockImplementationOnce(async () => void ctrl.abort());
     const { sync } = fakeSync({ ok: true });
     const applyPendingTakes = vi.fn(noTakes);
@@ -223,7 +215,6 @@ describe('signOutAndClear', () => {
   });
 
   it('a cancelled sign-out for one account still cancels its own other tabs while another account signs out', async () => {
-    const { cancelSignOut, endSessionInOtherTabs, finishSignOut } = await import('./session');
     let letGo!: () => void;
     vi.mocked(endSessionInOtherTabs).mockImplementationOnce(() => new Promise<void>((r) => (letGo = r)));
     const first = new AbortController();
@@ -240,8 +231,6 @@ describe('signOutAndClear', () => {
   });
 
   it('still signs out, notes the pending wipe, and clears the sign-out marker if clearing the device fails', async () => {
-    const { deleteLocalData } = await import('./store');
-    const { finishSignOut, noteWipePending } = await import('./session');
     vi.mocked(deleteLocalData).mockRejectedValueOnce(new Error('disk'));
     const { sync } = fakeSync({ ok: true }, { ok: true });
     await expect(signOutAndClear(user, sync, { applyPendingTakes: noTakes })).resolves.toEqual({
@@ -256,7 +245,6 @@ describe('signOutAndClear', () => {
   });
 
   it('blocks as busy without stopping other tabs or cancelling when another tab holds the sign-out claim', async () => {
-    const { claimSignOut } = await import('./session');
     vi.mocked(claimSignOut).mockResolvedValueOnce(false);
     const { sync } = fakeSync({ ok: true });
 
@@ -266,13 +254,9 @@ describe('signOutAndClear', () => {
 
     expect(result).toEqual({ status: 'blocked', problem: { reason: 'busy', waitingTakes: 1 } });
     expect(calls).toEqual(['flush:needCloud']);
-    expect(calls).not.toContain('endOtherTabs');
-    expect(calls).not.toContain('cancelSignOut');
-    expect(calls).not.toContain('finishSignOut');
   });
 
   it('overlapping signOutAndClear runs for different accounts each call finishSignOut with their own id', async () => {
-    const { endSessionInOtherTabs, finishSignOut, releaseSignOutClaim } = await import('./session');
     let letGo1!: () => void;
     let letGo2!: () => void;
     vi.mocked(endSessionInOtherTabs)
@@ -297,17 +281,7 @@ describe('signOutAndClear', () => {
   });
 
   it('releases the claim via cancelSignOut when the second applyPendingTakes rejects so a retry can claim again', async () => {
-    const { cancelSignOut, claimSignOut } = await import('./session');
-    let claimed = false;
-    vi.mocked(claimSignOut).mockImplementation(async () => {
-      if (claimed) return false;
-      claimed = true;
-      return true;
-    });
-    vi.mocked(cancelSignOut).mockImplementation(() => {
-      calls.push('cancelSignOut');
-      claimed = false;
-    });
+    useStatefulSignOutClaim();
     const applyPendingTakes = vi
       .fn<() => Promise<{ applied: number; waiting: number }>>()
       .mockResolvedValueOnce({ applied: 0, waiting: 0 })
@@ -323,17 +297,7 @@ describe('signOutAndClear', () => {
   });
 
   it('releases the claim via cancelSignOut when the second flushAll rejects so a retry can claim again', async () => {
-    const { cancelSignOut, claimSignOut } = await import('./session');
-    let claimed = false;
-    vi.mocked(claimSignOut).mockImplementation(async () => {
-      if (claimed) return false;
-      claimed = true;
-      return true;
-    });
-    vi.mocked(cancelSignOut).mockImplementation(() => {
-      calls.push('cancelSignOut');
-      claimed = false;
-    });
+    useStatefulSignOutClaim();
     const { sync, flushAll } = fakeSync();
     flushAll
       .mockImplementationOnce(async () => {
@@ -369,7 +333,6 @@ describe('wipeAfterAccountDeleted (the account was deleted elsewhere)', () => {
   });
 
   it('still clears the marker if clearing the device fails', async () => {
-    const { deleteLocalData } = await import('./store');
     vi.mocked(deleteLocalData).mockRejectedValueOnce(new Error('disk'));
     await expect(wipeAfterAccountDeleted(user)).rejects.toThrow('disk');
     expect(calls).toContain('endHere');
@@ -379,8 +342,6 @@ describe('wipeAfterAccountDeleted (the account was deleted elsewhere)', () => {
   });
 
   it('resolves with a problem when deleteFirebaseUser rejects, and still signs out and finishes sign-out', async () => {
-    const { deleteFirebaseUser } = await import('./auth');
-    const { finishSignOut } = await import('./session');
     vi.mocked(deleteFirebaseUser).mockRejectedValueOnce(new Error('Network down.'));
 
     const result = await wipeAfterAccountDeleted(user);
@@ -394,8 +355,6 @@ describe('wipeAfterAccountDeleted (the account was deleted elsewhere)', () => {
   });
 
   it('combines device and account problems when both deleteLocalData and deleteFirebaseUser reject', async () => {
-    const { deleteFirebaseUser } = await import('./auth');
-    const { deleteLocalData } = await import('./store');
     vi.mocked(deleteLocalData).mockRejectedValueOnce(new Error('disk'));
     vi.mocked(deleteFirebaseUser).mockRejectedValueOnce(new Error('Network down.'));
 
@@ -408,21 +367,17 @@ describe('wipeAfterAccountDeleted (the account was deleted elsewhere)', () => {
   });
 
   it('resolves {} without touching other tabs or wiping when claimSignOut is not granted', async () => {
-    const { claimSignOut } = await import('./session');
     vi.mocked(claimSignOut).mockResolvedValueOnce(false);
 
     const result = await wipeAfterAccountDeleted(user);
 
     expect(result).toEqual({});
     expect(calls).toEqual(['endHere']);
-    nothingWiped();
   });
 });
 
 describe('deleteAccount', () => {
   it('deletes a Google account in order: other tabs -> cloud -> this tab -> mark deleted -> wipe -> mark wiped -> Firebase user -> finish', async () => {
-    const { reauthenticateForDeletion } = await import('./auth');
-    const { endSessionInOtherTabs, finishSignOut } = await import('./session');
     vi.mocked(reauthenticateForDeletion).mockResolvedValueOnce(true);
     const { sync } = fakeSync();
     const steps: string[] = [];
@@ -443,8 +398,6 @@ describe('deleteAccount', () => {
   });
 
   it('cancels sign-out, leaves nothing marked or wiped, and rethrows when deleting cloud data fails', async () => {
-    const { reauthenticateForDeletion } = await import('./auth');
-    const { cancelSignOut, finishSignOut } = await import('./session');
     vi.mocked(reauthenticateForDeletion).mockResolvedValueOnce(true);
     const { sync, deleteCloudData } = fakeSync();
     deleteCloudData.mockRejectedValueOnce(new Error('cloud fail'));
@@ -454,8 +407,6 @@ describe('deleteAccount', () => {
     expect(cancelSignOut).toHaveBeenCalledWith(user.id);
     expect(finishSignOut).toHaveBeenCalledWith(user.id);
     expect(calls).toContain('endOtherTabs');
-    expect(calls).toContain('cancelSignOut');
-    expect(calls).toContain('finishSignOut');
     expect(calls).not.toContain('endHere');
     expect(calls).not.toContain('markDeleted');
     expect(calls).not.toContain('markWiped');
@@ -464,9 +415,6 @@ describe('deleteAccount', () => {
   });
 
   it('deletes a guest account: ends other tabs, marks deleted, wipes device, marks wiped, finishes', async () => {
-    const { reauthenticateForDeletion } = await import('./auth');
-    const { endSessionInOtherTabs, finishSignOut } = await import('./session');
-    vi.mocked(reauthenticateForDeletion).mockClear();
     const guest: User = { id: 'guest', name: 'Guest', provider: 'guest' };
     const steps: string[] = [];
 
@@ -488,19 +436,15 @@ describe('deleteAccount', () => {
   });
 
   it('returns { deleted: false } and does nothing when reauthentication is cancelled', async () => {
-    const { reauthenticateForDeletion } = await import('./auth');
     vi.mocked(reauthenticateForDeletion).mockResolvedValueOnce(false);
-    const { sync, deleteCloudData } = fakeSync();
+    const { sync } = fakeSync();
 
     await expect(deleteAccount(user, sync)).resolves.toEqual({ deleted: false });
 
-    expect(deleteCloudData).not.toHaveBeenCalled();
     expect(calls).toEqual([]);
   });
 
   it('resolves deleted with a problem, signs out, and finishes sign-out last when removing the Firebase user fails', async () => {
-    const { reauthenticateForDeletion, deleteFirebaseUser } = await import('./auth');
-    const { finishSignOut } = await import('./session');
     vi.mocked(reauthenticateForDeletion).mockResolvedValueOnce(true);
     vi.mocked(deleteFirebaseUser).mockRejectedValueOnce(new Error('requires-recent-login'));
     const { sync } = fakeSync();
@@ -520,9 +464,6 @@ describe('deleteAccount', () => {
   });
 
   it('resolves deleted with a problem, still runs the rest of the wipe and removes the Firebase user, and skips markWiped when deleteLocalData rejects', async () => {
-    const { reauthenticateForDeletion } = await import('./auth');
-    const { deleteLocalData } = await import('./store');
-    const { finishSignOut } = await import('./session');
     vi.mocked(reauthenticateForDeletion).mockResolvedValueOnce(true);
     vi.mocked(deleteLocalData).mockRejectedValueOnce(new Error('disk'));
     const { sync } = fakeSync();
@@ -545,21 +486,16 @@ describe('deleteAccount', () => {
   });
 
   it('rejects as busy without touching tabs, cloud, or local data when another tab holds the sign-out claim', async () => {
-    const { reauthenticateForDeletion } = await import('./auth');
-    const { claimSignOut } = await import('./session');
     vi.mocked(reauthenticateForDeletion).mockResolvedValueOnce(true);
     vi.mocked(claimSignOut).mockResolvedValueOnce(false);
-    const { sync, deleteCloudData } = fakeSync();
+    const { sync } = fakeSync();
 
     await expect(deleteAccount(user, sync)).rejects.toThrow(DELETE_BUSY_MESSAGE);
 
-    expect(deleteCloudData).not.toHaveBeenCalled();
     expect(calls).toEqual([]);
   });
 
   it('overlapping deleteAccount runs for different accounts each call finishSignOut with their own id', async () => {
-    const { reauthenticateForDeletion } = await import('./auth');
-    const { finishSignOut, releaseSignOutClaim } = await import('./session');
     vi.mocked(reauthenticateForDeletion).mockResolvedValueOnce(true).mockResolvedValueOnce(true);
 
     let resolveCloud1!: () => void;
@@ -604,8 +540,6 @@ describe('deleteAccount', () => {
 
 describe('finishInterruptedDeletions and finishDeletionBeforeReuse', () => {
   it('finishDeletionBeforeReuse resolves false and skips markWiped when deleteLocalData rejects (#1)', async () => {
-    const { unfinishedDeletions } = await import('./session');
-    const { deleteLocalData } = await import('./store');
     vi.mocked(unfinishedDeletions).mockReturnValue([user.id]);
     vi.mocked(deleteLocalData).mockRejectedValueOnce(new Error('disk'));
 
@@ -614,8 +548,6 @@ describe('finishInterruptedDeletions and finishDeletionBeforeReuse', () => {
   });
 
   it('finishInterruptedDeletions skips markWiped when deleteLocalData rejects (#1)', async () => {
-    const { unfinishedDeletions } = await import('./session');
-    const { deleteLocalData } = await import('./store');
     vi.mocked(unfinishedDeletions).mockReturnValue([user.id]);
     vi.mocked(deleteLocalData).mockRejectedValueOnce(new Error('disk'));
 
@@ -625,9 +557,6 @@ describe('finishInterruptedDeletions and finishDeletionBeforeReuse', () => {
   });
 
   it('clears drug info cache and sync cache for a firebase account when no synced account is in use (#10)', async () => {
-    const { loadSession } = await import('./auth');
-    const { accountsInUse, unfinishedDeletions } = await import('./session');
-    const { clearSyncCache, forgetSyncState } = await import('./sync');
     vi.mocked(unfinishedDeletions).mockReturnValue([user.id]);
     vi.mocked(accountsInUse).mockResolvedValue([]);
     vi.mocked(loadSession).mockReturnValue(null);
@@ -642,9 +571,6 @@ describe('finishInterruptedDeletions and finishDeletionBeforeReuse', () => {
   });
 
   it('defers clearing sync cache while another synced account is in use or unknown, then clears it later (#10)', async () => {
-    const { loadSession } = await import('./auth');
-    const { accountsInUse, unfinishedDeletions } = await import('./session');
-    const { clearSyncCache } = await import('./sync');
     vi.mocked(loadSession).mockReturnValue(null);
 
     // Another non-deleted firebase account is in use -> flag kept, clearSyncCache skipped

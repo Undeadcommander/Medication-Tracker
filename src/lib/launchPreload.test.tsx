@@ -218,11 +218,10 @@ describe('launch preload & zero-flash hydration', () => {
     state.storedKeys.set(uid, stored);
     state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
 
-    const { preloadLaunchData, useAppData, wasPreloadedAtLaunch } = await import('./store');
+    const { preloadLaunchData, useAppData } = await import('./store');
     const localDb = await import('./localDb');
 
     await preloadLaunchData(userId, uid);
-    expect(wasPreloadedAtLaunch(userId)).toBe(true);
     // Common unlocked launch has no sealed mark: clearSealedMark (readwrite tx) must NOT run.
     expect(vi.mocked(localDb.clearSealedMark)).not.toHaveBeenCalled();
 
@@ -267,12 +266,11 @@ describe('launch preload & zero-flash hydration', () => {
     localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
     state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
 
-    const { preloadLaunchData, useAppData, wasPreloadedAtLaunch } = await import('./store');
+    const { preloadLaunchData, useAppData } = await import('./store');
     const localDb = await import('./localDb');
 
     await preloadLaunchData(userId, uid);
 
-    expect(wasPreloadedAtLaunch(userId)).toBe(false);
     expect(vi.mocked(localDb.loadAccount)).not.toHaveBeenCalled();
 
     let latest: { loaded: boolean; access: string; medCount: number } | null = null;
@@ -350,12 +348,10 @@ describe('launch preload & zero-flash hydration', () => {
     state.storedKeys.set(uid, stored);
     state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
 
-    const { discardLaunchLoad, preloadLaunchData, useAppData, wasPreloadedAtLaunch } = await import('./store');
+    const { discardLaunchLoad, preloadLaunchData, useAppData } = await import('./store');
     await preloadLaunchData(userId, uid);
-    expect(wasPreloadedAtLaunch(userId)).toBe(true);
 
     discardLaunchLoad();
-    expect(wasPreloadedAtLaunch(userId)).toBe(false);
 
     let latest: { loaded: boolean; medCount: number } | null = null;
     function Probe() {
@@ -494,7 +490,7 @@ describe('launch preload & zero-flash hydration', () => {
       };
     });
 
-    const { preloadLaunchData, useAppData, wasPreloadedAtLaunch } = await import('./store');
+    const { preloadLaunchData, useAppData } = await import('./store');
     const pending = preloadLaunchData(userId, uid);
 
     let latest: { loaded: boolean; medCount: number } | null = null;
@@ -513,14 +509,13 @@ describe('launch preload & zero-flash hydration', () => {
     expect(latest).toEqual({ loaded: true, medCount: 1 });
     expect(vi.mocked(localDb.loadAccount)).toHaveBeenCalledTimes(1);
 
-    // Now the slow preload key resolves late: it must NOT start a duplicate loadForUser or mark preloaded.
+    // Now the slow preload key resolves late: it must NOT start a duplicate loadForUser.
     await act(async () => {
       releasePreloadKey(stored);
       await pending;
       await new Promise((r) => setTimeout(r, 15));
     });
 
-    expect(wasPreloadedAtLaunch(userId)).toBe(false);
     expect(vi.mocked(localDb.loadAccount)).toHaveBeenCalledTimes(1);
   });
 
@@ -807,5 +802,201 @@ describe('launch preload & zero-flash hydration', () => {
     });
 
     expect(latest).toEqual({ state: 'error', problem: 'connection', lock: 'checking' });
+  });
+
+  it('D08-B1: durably queues early edits in localStorage if tab closes or sync.ts fails to import', async () => {
+    const uid = 'u-early-durable';
+    const userId = `firebase:${uid}`;
+    const stored: StoredKey = { key: fakeCryptoKey(), keyId: 'k1' };
+    localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
+    localStorage.setItem(`medtracker.synced.${uid}`, '1');
+    state.storedKeys.set(uid, stored);
+    state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
+
+    vi.doMock('./sync', async () => {
+      await new Promise(() => {}); // never resolves before tab closes
+    });
+
+    const { preloadLaunchData, useAppData } = await import('./store');
+    await preloadLaunchData(userId, uid);
+
+    let logDoseFn!: (medId: string, scheduledFor: string, status: 'taken' | 'skipped') => void;
+    function Probe() {
+      const hook = useAppData(userId, uid);
+      logDoseFn = hook.logDose;
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<Probe />);
+    });
+    await act(async () => {
+      logDoseFn(sampleMed.id, '2026-06-10T08:00:00.000Z', 'taken');
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // Tab closes before sync.ts ever loads.
+    await act(async () => {
+      root!.unmount();
+      root = null;
+    });
+
+    const raw = localStorage.getItem(`medtracker.syncq.${uid}`);
+    expect(raw).not.toBeNull();
+    const queued = JSON.parse(raw!) as Array<{ id: string; ref: { kind: string; id: string; upsert?: boolean }; owner?: string }>;
+    expect(queued).toHaveLength(1);
+    expect(queued[0].ref.kind).toBe('log');
+    expect(queued[0].ref.upsert).toBe(true);
+    expect(queued[0].owner).toBeUndefined();
+  });
+
+  it('D08-B1: keeps early edit queued in localStorage when a key lock broadcasts during sync.ts import', async () => {
+    const uid = 'u-early-keylock';
+    const userId = `firebase:${uid}`;
+    const stored: StoredKey = { key: fakeCryptoKey(), keyId: 'k1' };
+    localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
+    state.storedKeys.set(uid, stored);
+    state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [] });
+
+    let releaseSyncImport!: () => void;
+    const syncImportGate = new Promise<void>((r) => (releaseSyncImport = r));
+    vi.doMock('./sync', async () => {
+      await syncImportGate;
+      return {
+        encryptionMarker: vi.fn(() => 'on' as const),
+        localCopySettled: vi.fn(async () => {}),
+        discardIfSynced: vi.fn(async () => false),
+        releaseSyncClient: vi.fn(async () => {}),
+        preloadSync: vi.fn(),
+        startSync: vi.fn(() => ({
+          push: vi.fn(),
+          stop: vi.fn(),
+          retry: vi.fn(),
+          lockedElsewhere: vi.fn(),
+          prepareSetup: vi.fn(),
+          unlock: vi.fn(),
+          changePassphrase: vi.fn(),
+          getRecoveryKey: vi.fn(),
+          prepareNewRecoveryKey: vi.fn(),
+          prepareReset: vi.fn(),
+          forgetKey: vi.fn(),
+          deleteCloudData: vi.fn(),
+          dataKey: () => null,
+          deletedInCloud: () => false,
+          flushAll: vi.fn(async () => ({ ok: true as const })),
+        })),
+      };
+    });
+
+    const { preloadLaunchData, useAppData } = await import('./store');
+    await preloadLaunchData(userId, uid);
+
+    let logDoseFn!: (medId: string, scheduledFor: string, status: 'taken' | 'skipped') => void;
+    function Probe() {
+      const hook = useAppData(userId, uid);
+      logDoseFn = hook.logDose;
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<Probe />);
+    });
+    await act(async () => {
+      logDoseFn(sampleMed.id, '2026-06-10T08:00:00.000Z', 'taken');
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // Another tab broadcasts a key lock before sync.ts finishes importing.
+    const ch = new BroadcastChannel('medtracker-keys');
+    await act(async () => {
+      ch.postMessage({ uid, forgot: 'k1' });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await act(async () => {
+      releaseSyncImport();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    ch.close();
+
+    const queued = JSON.parse(localStorage.getItem(`medtracker.syncq.${uid}`) ?? '[]') as Array<{ ref: { kind: string } }>;
+    expect(queued).toHaveLength(1);
+    expect(queued[0].ref.kind).toBe('log');
+  });
+
+  it('D08-B1: early dose undo queues a deletion ref, and an in-flight local save still queues when ordinary sign-out ends the session', async () => {
+    const uid = 'u-early-signout';
+    const userId = `firebase:${uid}`;
+    const stored: StoredKey = { key: fakeCryptoKey(), keyId: 'k1' };
+    const existingLog = {
+      id: 'log-1',
+      medId: sampleMed.id,
+      scheduledFor: '2026-06-10T08:00:00.000Z',
+      status: 'taken' as const,
+      loggedAt: '2026-06-10T08:05:00.000Z',
+    };
+    localStorage.setItem(`medtracker.e2ee.${uid}`, '1');
+    state.storedKeys.set(uid, stored);
+    state.accounts.set(userId, { version: 1, medications: [sampleMed], doseLogs: [existingLog] });
+
+    let releaseWrite!: () => void;
+    const localDb = await import('./localDb');
+    vi.mocked(localDb.writeChanges).mockImplementationOnce(
+      () => new Promise<void>((r) => (releaseWrite = r)),
+    );
+    vi.doMock('./sync', async () => {
+      await new Promise(() => {});
+    });
+
+    const { preloadLaunchData, useAppData } = await import('./store');
+    await preloadLaunchData(userId, uid);
+
+    let undoDoseFn!: (medId: string, scheduledFor: string) => void;
+    function Probe() {
+      const hook = useAppData(userId, uid);
+      undoDoseFn = hook.undoDose;
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<Probe />);
+    });
+    // Start undoing the dose while writeChanges is held, then simulate ordinary sign-out ending this session.
+    await act(async () => {
+      undoDoseFn(sampleMed.id, existingLog.scheduledFor);
+    });
+    const { endSessionHere } = await import('./session');
+    const ending = endSessionHere(userId);
+    releaseWrite();
+    await ending;
+    await new Promise((r) => setTimeout(r, 20));
+
+    const queued = JSON.parse(localStorage.getItem(`medtracker.syncq.${uid}`) ?? '[]') as Array<{
+      ref: { kind: string; id: string; del?: boolean };
+    }>;
+    expect(queued).toHaveLength(1);
+    expect(queued[0].ref.kind).toBe('log');
+    expect(queued[0].ref.id).toBe('log-1');
+    expect(queued[0].ref.del).toBe(true);
+  });
+
+  it('D08-B1: dropEarlyQueued removes placeholders after normal handoff and preserves them when localStorage write fails', async () => {
+    const uid = 'u-drop-early';
+    const { appendEarlyRefs } = await import('./syncQueue');
+    const actualSync = await vi.importActual<typeof import('./sync')>('./sync');
+    const ids = appendEarlyRefs(
+      uid,
+      { version: 1, medications: [sampleMed], doseLogs: [] },
+      {
+        version: 1,
+        medications: [sampleMed],
+        doseLogs: [{ id: 'l1', medId: sampleMed.id, scheduledFor: '2026-06-10T08:00:00.000Z', status: 'taken', loggedAt: '2026-06-10T08:01:00.000Z' }],
+      },
+    );
+    expect(ids).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem(`medtracker.syncq.${uid}`) ?? '[]')).toHaveLength(1);
+
+    actualSync.dropEarlyQueued(uid, ids);
+    expect(localStorage.getItem(`medtracker.syncq.${uid}`)).toBeNull();
   });
 });

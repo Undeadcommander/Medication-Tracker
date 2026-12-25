@@ -24,6 +24,7 @@ import { logsByMed, stampEdit, supplyOnHand, unitsPerDose } from './supply';
 import { accountDeletedSince, checkDeletedElsewhere, deletionMark, holdSession, isAccountDeleted, isSigningOut, pendingWipes } from './session';
 import { loadDeviceKey, type StoredKey } from './keyStore';
 import { encryptionMarker as readEncryptionMarker } from './encryptionMarker';
+import { appendEarlyRefs } from './syncQueue';
 import type { SyncHandle, SyncStatus, UnlockedKey } from './sync';
 
 /** Dose history is kept for a year (mirrors syncOps.LOG_RETENTION_MS without pulling syncOps into boot). */
@@ -143,18 +144,10 @@ let launchLoad: {
   invalidated: boolean;
   /** Discarded or aborted: any in-flight preload loadForUser should stop without writing. */
   discarded: boolean;
-  /** Handed over to useAppData: do not start new preload work or mark preloadedAtLaunchUserId late. */
+  /** Handed over to useAppData: do not start new preload work late. */
   taken: boolean;
   stop: () => void;
 } | null = null;
-
-/** Account whose launch preload hydrated the initial UI (used to defer background auth until after first paint). */
-let preloadedAtLaunchUserId: string | null = null;
-
-/** True when `userId` was hydrated from launch preload (false in unit tests and non-preloaded sessions). */
-export function wasPreloadedAtLaunch(userId: string): boolean {
-  return preloadedAtLaunchUserId === userId;
-}
 
 /**
  * Release any unused launch preload (e.g. App opened on SignInScreen or a different account than
@@ -170,7 +163,6 @@ export function discardLaunchLoad(keepUserId?: string): void {
   l.settled = null;
   l.messages.length = 0;
   l.stop();
-  if (preloadedAtLaunchUserId === l.userId) preloadedAtLaunchUserId = null;
 }
 
 /**
@@ -218,7 +210,6 @@ export function preloadLaunchData(userId: string, syncUid?: string): Promise<voi
       entry.discarded = true;
       entry.settled = null;
       entry.messages.length = 0;
-      if (preloadedAtLaunchUserId === userId) preloadedAtLaunchUserId = null;
     }
   });
 
@@ -238,7 +229,6 @@ export function preloadLaunchData(userId: string, syncUid?: string): Promise<voi
       .then((res) => {
         if (!entry.taken && stillValid()) {
           entry.settled = res;
-          preloadedAtLaunchUserId = userId;
         }
       })
       .catch(() => {});
@@ -270,7 +260,6 @@ export function preloadLaunchData(userId: string, syncUid?: string): Promise<voi
         return result.then((res) => {
           if (!entry.taken && stillValid()) {
             entry.settled = { ...res, unlockedKey: stored };
-            preloadedAtLaunchUserId = userId;
           }
         });
       })
@@ -679,8 +668,17 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
   /** A save failed: the next one writes everything, so nothing it missed is lost. */
   const dirtyRef = useRef(false);
   const syncRef = useRef<SyncHandle | null>(null);
-  /** Edits committed on a hydrated Google launch before loadSync() resolves: handed to sync once it starts. */
-  const pendingSyncPushesRef = useRef<Array<{ prev: AppData; next: AppData; saved: Promise<boolean> }>>([]);
+  /** Edits committed on a hydrated Google launch before loadSync() resolves: persisted to the shared queue and handed to sync once it starts. */
+  const pendingSyncPushesRef = useRef<
+    Array<{
+      prev: AppData;
+      next: AppData;
+      saved: Promise<boolean>;
+      savedOk: boolean;
+      handedOff: boolean;
+      queuedIds: string[];
+    }>
+  >([]);
   const [syncControls, setSyncControls] = useState<SyncHandle | null>(null);
   const onAccountDeletedRef = useRef(onAccountDeleted);
   onAccountDeletedRef.current = onAccountDeleted;
@@ -794,8 +792,21 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
       if (syncRef.current) {
         syncRef.current.push(prev, next, saved);
       } else if (syncUid) {
-        // Hydrated launch: sync.ts is still importing; hand over as soon as startSync returns.
-        pendingSyncPushesRef.current.push({ prev, next, saved });
+        // Hydrated launch: sync.ts is still importing. Persist to localStorage as soon as the local
+        // write succeeds so closing, reloading after an import failure, or a key lock during import
+        // never drops the edit (startSync adopts unowned entries, and normal handoff replaces them).
+        const entry = { prev, next, saved, savedOk: false, handedOff: false, queuedIds: [] as string[] };
+        entry.saved = saved.then((ok) => {
+          if (ok && !entry.handedOff && !accountDeletedSince(userId, sessionMark)) {
+            entry.savedOk = true;
+            entry.queuedIds = appendEarlyRefs(syncUid, prev, next);
+          }
+          return ok;
+        });
+        pendingSyncPushesRef.current.push(entry);
+        const handedOver = entry.saved.then(() => {});
+        savingRef.current = Promise.all([savingRef.current, handedOver]);
+        return;
       }
       const handedOver = saved.then(() => {}); // (after sync has it, see push)
       savingRef.current = Promise.all([savingRef.current, handedOver]);
@@ -860,11 +871,7 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
         const invalidatedNow = keyChangedDuringImport || isLaunchInvalidated(userId, syncUid);
         const effectiveInitialKey = invalidatedNow ? undefined : initialKey;
         const effectivePreloadKey = invalidatedNow ? undefined : preloadKey;
-        const effectiveDefer: boolean | 'when-open' = invalidatedNow
-          ? 'when-open'
-          : effectiveInitialKey
-            ? true
-            : deferConnect;
+        const effectiveDefer: boolean | 'when-open' = invalidatedNow ? 'when-open' : deferConnect;
         if (invalidatedNow && hydratedOnMount?.unlockedKey) {
           pendingSyncPushesRef.current = [];
           needsLoadRef.current = true;
@@ -921,7 +928,17 @@ export function useAppData(userId: string, syncUid?: string, onAccountDeleted?: 
         if (earlyPushes.length) {
           pendingSyncPushesRef.current = [];
           if (!invalidatedNow) {
-            for (const p of earlyPushes) handle.push(p.prev, p.next, p.saved);
+            for (const p of earlyPushes) {
+              p.handedOff = true;
+              if (p.savedOk) {
+                // Already saved locally: hand off synchronously so handle.push() owns it before
+                // removing the unowned placeholder entries from localStorage.
+                handle.push(p.prev, p.next);
+                if ('dropEarlyQueued' in sync) sync.dropEarlyQueued(syncUid, p.queuedIds);
+              } else {
+                handle.push(p.prev, p.next, p.saved);
+              }
+            }
           }
         }
         setSyncControls(handle);

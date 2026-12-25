@@ -4,16 +4,13 @@
  */
 import type { Plugin } from 'vite';
 
-export function versionJson(commit = process.env.CF_PAGES_COMMIT_SHA): string {
-  return `${JSON.stringify({ commit: commit || 'local' })}\n`;
-}
-
 export function buildVersion(): Plugin {
   return {
     name: 'build-version',
     apply: 'build',
     generateBundle() {
-      this.emitFile({ type: 'asset', fileName: 'version.json', source: versionJson() });
+      const source = `${JSON.stringify({ commit: process.env.CF_PAGES_COMMIT_SHA || 'local' })}\n`;
+      this.emitFile({ type: 'asset', fileName: 'version.json', source });
     },
   };
 }

@@ -6,11 +6,8 @@ export interface MedicationNameInputProps {
   id?: string;
   value: string;
   onChange: (text: string) => void;
-  /**
-   * The name is one the search knows, with the strengths it comes in: picked from the list, or typed
-   * out in full (`typed`).
-   */
-  onPick: (pick: { name: string; strengths: DrugStrength[]; typed?: boolean }) => void;
+  /** The name is one the search knows, with the strengths it comes in. */
+  onPick: (pick: { name: string; strengths: DrugStrength[] }) => void;
   autoFocus?: boolean;
 }
 
@@ -41,19 +38,13 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
   const timerRef = useRef<number | undefined>(undefined);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(
-    () => () => {
-      window.clearTimeout(timerRef.current);
-      abortRef.current?.abort();
-    },
-    [],
-  );
-
   const cancelPending = useCallback(() => {
     window.clearTimeout(timerRef.current);
     abortRef.current?.abort();
     abortRef.current = null;
   }, []);
+
+  useEffect(() => cancelPending, [cancelPending]);
 
   const runSearch = useCallback(async (query: string) => {
     abortRef.current?.abort();
@@ -61,14 +52,13 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
     abortRef.current = controller;
     setLoading(true);
     try {
-      let found = await searchDrugs(query, controller.signal);
+      const found = await searchDrugs(query, controller.signal);
       let alternatives: string[] = [];
       if (found.length === 0) {
         alternatives = await suggestSpellings(query, controller.signal).catch((e: unknown) => {
           if (isAbortError(e)) throw e;
           return [];
         });
-        found = [];
       }
       if (controller.signal.aborted) return;
       setItems(found);
@@ -79,7 +69,7 @@ export function MedicationNameInput({ id, value, onChange, onPick, autoFocus }: 
       setLoading(false);
       // (Not when it comes in more than one kind, e.g. eye drops and tablets: that's the user's to pick.)
       const exact = found.filter((s) => norm(s.name) === norm(query));
-      if (exact.length === 1) onPickRef.current({ name: query, strengths: exact[0].strengths, typed: true });
+      if (exact.length === 1) onPickRef.current({ name: query, strengths: exact[0].strengths });
     } catch (e) {
       if (isAbortError(e) || controller.signal.aborted) return;
       // Network/API failure: stay quiet, free text keeps working.

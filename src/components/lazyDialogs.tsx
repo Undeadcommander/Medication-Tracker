@@ -110,13 +110,8 @@ export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>
         />
       );
     }
-    // Loading: a dialog shows up a moment later; full-page/inline views keep a spinner visible.
-    if (loadingFallback) return loadingFallback();
-    return inline ? (
-      <section className="empty card" role="status" aria-label="Loading">
-        <span className="spinner" aria-hidden />
-      </section>
-    ) : null;
+    // Loading: a dialog shows up a moment later; full-page/pane views supply loadingFallback.
+    return loadingFallback ? loadingFallback() : null;
   }
   return [OnDemand, preload] as const;
 }
@@ -131,7 +126,7 @@ export const [SignInScreen, preloadSignInScreen] = onDemand(
     </main>
   ),
 );
-function loadingPane() {
+export function loadingPane() {
   return (
     <section className="pane-loading card" role="status" aria-label="Loading">
       <span className="spinner" aria-hidden />

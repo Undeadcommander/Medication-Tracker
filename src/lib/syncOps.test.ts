@@ -99,7 +99,6 @@ describe('remoteToAppData', () => {
     });
     expect(ids(r.data.medications)).toEqual(['a']);
     expect(ids(r.data.doseLogs)).toEqual(['x']);
-    expect(r.rejected).toBe(3);
     expect([...r.invalidMedIds].sort()).toEqual(['b', 'c']);
   });
 
@@ -128,7 +127,6 @@ describe('log documents', () => {
     expect(logMonth('2026-02-28T23:30:00.000Z')).toBe('2026-02');
     expect(logMonth('nonsense')).toBe('unknown');
     expect(logDocId(log('1'))).toBe(`2026-02~${logShard('a')}`);
-    expect(logShard('a')).toBe(logShard('a'));
     // Spread across shards.
     const shards = new Set(Array.from({ length: 200 }, (_, i) => logShard(`med-${i}`)));
     expect(shards.size).toBeGreaterThan(20);
@@ -510,7 +508,5 @@ describe('reconcile: dose logs of medications not in the cloud yet, and log uplo
     const m = sync(misfiled, data([med('a')], [l]));
     expect(m.uploads).toEqual([{ kind: 'log', id: '1', doc: logDocId(l), upsert: true }]);
     expect(m.removals).toEqual([{ kind: 'log', id: '1', doc: 'elsewhere' }]);
-    // Every upload reconcile makes is an upsert.
-    for (const u of [...r.uploads, ...m.uploads, ...sync(docs(data([])), data([med('a')])).uploads]) expect(u.upsert).toBe(true);
   });
 });

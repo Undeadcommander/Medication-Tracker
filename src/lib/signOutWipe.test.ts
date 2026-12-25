@@ -100,7 +100,6 @@ const {
   signOutAndClear,
   finishDeletionBeforeReuse,
   finishInterruptedDeletions,
-  needsCleanupBeforeReuse,
   SIGN_OUT_DEVICE_PROBLEM,
 } = await import('./account');
 const authMod = await import('./auth');
@@ -119,7 +118,7 @@ const noTakes = async () => ({ applied: 0, waiting: 0 });
 beforeEach(() => {
   storage.clear();
   heldLockNames.clear();
-  sessionMod.finishSignOut();
+  sessionMod.finishSignOut(user.id);
   vi.clearAllMocks();
   vi.mocked(authMod.loadSession).mockImplementation(() => null);
   vi.mocked(storeMod.deleteLocalData).mockImplementation(async () => {});
@@ -127,7 +126,7 @@ beforeEach(() => {
 });
 
 afterAll(() => {
-  sessionMod.finishSignOut();
+  sessionMod.finishSignOut(user.id);
   vi.stubGlobal('navigator', origNavigator);
 });
 
@@ -142,18 +141,16 @@ describe('sign-out device wipe failure and recovery (#2)', () => {
     expect(sessionMod.isSigningOut(user.id)).toBe(false);
     expect(sessionMod.isLeavingHere(user.id)).toBe(false);
     expect(sessionMod.pendingWipes()).toEqual([user.id]);
-    expect(needsCleanupBeforeReuse(user.id)).toBe(true);
   });
 
   it('finishDeletionBeforeReuse retries deleteLocalData, clears sync state, and removes the note', async () => {
     vi.mocked(storeMod.deleteLocalData).mockRejectedValueOnce(new Error('disk full'));
     await signOutAndClear(user, fakeSync(), { applyPendingTakes: noTakes });
-    expect(needsCleanupBeforeReuse(user.id)).toBe(true);
+    expect(sessionMod.pendingWipes()).toEqual([user.id]);
 
     vi.clearAllMocks();
     vi.mocked(storeMod.deleteLocalData).mockRejectedValueOnce(new Error('still failing'));
     await expect(finishDeletionBeforeReuse(user.id)).resolves.toBe(false);
-    expect(needsCleanupBeforeReuse(user.id)).toBe(true);
     expect(sessionMod.pendingWipes()).toEqual([user.id]);
 
     vi.clearAllMocks();
@@ -167,12 +164,12 @@ describe('sign-out device wipe failure and recovery (#2)', () => {
       unlessSyncing: true,
     });
     expect(sessionMod.pendingWipes()).toEqual([]);
-    expect(needsCleanupBeforeReuse(user.id)).toBe(false);
+    expect(sessionMod.isAccountDeleted(user.id)).toBe(false);
   });
 
   it('finishInterruptedDeletions retries noted sign-out wipes and clears their notes', async () => {
     sessionMod.noteWipePending(user.id, true);
-    expect(needsCleanupBeforeReuse(user.id)).toBe(true);
+    expect(sessionMod.pendingWipes()).toEqual([user.id]);
 
     await finishInterruptedDeletions();
 
@@ -185,7 +182,7 @@ describe('sign-out device wipe failure and recovery (#2)', () => {
       unlessSyncing: true,
     });
     expect(sessionMod.pendingWipes()).toEqual([]);
-    expect(needsCleanupBeforeReuse(user.id)).toBe(false);
+    expect(sessionMod.isAccountDeleted(user.id)).toBe(false);
   });
 
   it('un-notes an in-use account without deleting its data', async () => {
@@ -199,7 +196,7 @@ describe('sign-out device wipe failure and recovery (#2)', () => {
     expect(drugMod.clearDrugInfoCache).not.toHaveBeenCalled();
     expect(syncMod.clearSyncCache).not.toHaveBeenCalled();
     expect(sessionMod.pendingWipes()).toEqual([]);
-    expect(needsCleanupBeforeReuse(user.id)).toBe(false);
+    expect(sessionMod.isAccountDeleted(user.id)).toBe(false);
 
     // Same guard applies in finishDeletionBeforeReuse.
     sessionMod.noteWipePending(user.id, true);

@@ -4,6 +4,7 @@
 // WebCrypto, and a first-come-first-served Web Locks stand-in.
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMapStorage } from '../test/fakeDom';
 import { makeSchedule } from '../../shared/schedule';
 import type { AppData, DoseLog, Medication } from '../../shared/types';
 
@@ -43,15 +44,7 @@ beforeEach(async () => {
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('IDBKeyRange', IDBKeyRange);
   const storage = new Map<string, string>();
-  vi.stubGlobal('localStorage', {
-    get length() {
-      return storage.size;
-    },
-    key: (i: number) => [...storage.keys()][i] ?? null,
-    getItem: (k: string) => storage.get(k) ?? null,
-    setItem: (k: string, v: string) => void storage.set(k, String(v)),
-    removeItem: (k: string) => void storage.delete(k),
-  });
+  vi.stubGlobal('localStorage', createMapStorage(storage));
   // Exclusive Web Locks, first come first served.
   const queues = new Map<string, Promise<unknown>>();
   vi.stubGlobal('navigator', {

@@ -42,12 +42,8 @@ function photoBase(url: string): string {
 /** Matches `AVATAR_CACHE` in public/sw.js (`dosely-avatar-${SCOPE_URL.pathname}`), including relative BASE_URLs. */
 export function avatarCacheName(baseUrl = import.meta.env.BASE_URL || '/', pageHref?: string): string {
   const origin = pageHref ?? (typeof location !== 'undefined' ? location.href : 'https://localhost/');
-  try {
-    const pathname = new URL(baseUrl, origin).pathname.replace(/\/?$/, '/');
-    return `dosely-avatar-${pathname}`;
-  } catch {
-    return `dosely-avatar-${baseUrl.replace(/\/?$/, '/')}`;
-  }
+  const pathname = new URL(baseUrl, origin).pathname.replace(/\/?$/, '/');
+  return `dosely-avatar-${pathname}`;
 }
 
 function readCurrentSession(): StoredSession | null {
@@ -110,7 +106,6 @@ function blobToDataUrl(blob: Blob): Promise<string | null> {
 }
 
 async function downscaleToDataUrl(blob: Blob): Promise<string | null> {
-  if (typeof document === 'undefined' || typeof createImageBitmap !== 'function') return null;
   let bitmap: ImageBitmap | null = null;
   try {
     bitmap = await createImageBitmap(blob);
@@ -152,24 +147,19 @@ export function warmCachedAvatar(userId: string, url: string): Promise<string | 
   const pending = inFlight.get(key);
   if (pending) return pending;
   const epoch = clearEpoch;
+  const fail = () => {
+    noteFailure(url);
+    return null;
+  };
   const run = (async () => {
     try {
       if (typeof fetch !== 'function' || typeof FileReader === 'undefined') return null;
       const res = await fetch(url, { mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer' });
-      if (!res.ok) {
-        noteFailure(url);
-        return null;
-      }
+      if (!res.ok) return fail();
       const blob = await res.blob();
-      if (!blob.type.startsWith('image/')) {
-        noteFailure(url);
-        return null;
-      }
+      if (!blob.type.startsWith('image/')) return fail();
       const dataUrl = blob.size <= MAX_RAW_BLOB_BYTES ? await blobToDataUrl(blob) : await downscaleToDataUrl(blob);
-      if (!dataUrl) {
-        noteFailure(url);
-        return null;
-      }
+      if (!dataUrl) return fail();
       if (epoch !== clearEpoch) return null;
       // Don't write back if the user signed out or switched accounts (even to one without a photo)
       // while the fetch was in flight.
@@ -178,8 +168,7 @@ export function warmCachedAvatar(userId: string, url: string): Promise<string | 
       if (!sess.picture || photoBase(sess.picture) !== photoBase(url)) return null;
       return storeAvatar(userId, url, dataUrl);
     } catch {
-      noteFailure(url);
-      return null;
+      return fail();
     } finally {
       inFlight.delete(key);
     }

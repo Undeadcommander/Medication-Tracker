@@ -9,257 +9,7 @@ import { makeSchedule } from '../../shared/schedule';
 import type { AppData, DoseLog, Medication } from '../../shared/types';
 import { createKeyBundle, encryptLog, encryptMed, unlockWithPassphrase, type KeyBundle } from './syncCrypto';
 import { logDocId } from './syncOps';
-
-// ---------- minimal DOM + Web API shim for React 19 in Node ----------
-
-interface FakeEl {
-  nodeType: number;
-  tagName: string;
-  nodeName: string;
-  id: string;
-  className: string;
-  childNodes: FakeNode[];
-  children: FakeEl[];
-  style: Record<string, string> & { setProperty(k: string, v: string): void; removeProperty(k: string): void };
-  dataset: Record<string, string>;
-  ownerDocument: FakeDoc;
-  parentNode: FakeNode | null;
-  offsetParent: object | null;
-  _attrs: Map<string, string>;
-  _listeners: Map<string, Set<(e: unknown) => void>>;
-  setAttribute(k: string, v: string): void;
-  getAttribute(k: string): string | null;
-  removeAttribute(k: string): void;
-  hasAttribute(k: string): boolean;
-  addEventListener(t: string, fn: (e: unknown) => void): void;
-  removeEventListener(t: string, fn: (e: unknown) => void): void;
-  dispatchEvent(ev: Record<string, unknown>): boolean;
-  click(): void;
-  focus(): void;
-  contains(other: FakeNode | null): boolean;
-  querySelectorAll(sel: string): FakeEl[];
-  querySelector(sel: string): FakeEl | null;
-  appendChild<T extends FakeNode>(c: T): T;
-  insertBefore<T extends FakeNode>(c: T, ref: FakeNode | null): T;
-  removeChild<T extends FakeNode>(c: T): T;
-  readonly firstChild: FakeNode | null;
-  textContent: string;
-}
-
-type FakeNode =
-  | FakeEl
-  | { nodeType: 3 | 8; data: string; nodeValue?: string; parentNode: FakeNode | null; ownerDocument: FakeDoc };
-
-interface FakeDoc {
-  nodeType: 9;
-  defaultView: typeof globalThis;
-  documentElement: FakeEl;
-  head: FakeEl;
-  body: FakeEl;
-  parentNode: null;
-  visibilityState: string;
-  activeElement: FakeEl | null;
-  _listeners: Map<string, Set<(e: unknown) => void>>;
-  createElement(tag: string): FakeEl;
-  createElementNS(ns: string, tag: string): FakeEl;
-  createTextNode(t: string): FakeNode;
-  createComment(t: string): FakeNode;
-  addEventListener(t: string, fn: (e: unknown) => void): void;
-  removeEventListener(t: string, fn: (e: unknown) => void): void;
-  getElementById(id: string): FakeEl | null;
-  querySelectorAll(sel: string): FakeEl[];
-  querySelector(sel: string): FakeEl | null;
-}
-
-function walkEls(node: FakeNode, pred: (el: FakeEl) => boolean, out: FakeEl[] = []): FakeEl[] {
-  if (node.nodeType === 1) {
-    const el = node as FakeEl;
-    if (pred(el)) out.push(el);
-    for (const c of el.childNodes) walkEls(c, pred, out);
-  }
-  return out;
-}
-
-function matchesSimple(el: FakeEl, sel: string): boolean {
-  if (sel.startsWith('.')) return el.className.split(/\s+/).includes(sel.slice(1));
-  if (sel.startsWith('#')) return el.id === sel.slice(1);
-  return el.tagName.toLowerCase() === sel.toLowerCase();
-}
-
-function makeEl(tag: string, doc: FakeDoc): FakeEl {
-  const el: FakeEl = {
-    nodeType: 1,
-    tagName: tag.toUpperCase(),
-    nodeName: tag.toUpperCase(),
-    id: '',
-    className: '',
-    childNodes: [],
-    get children() {
-      return el.childNodes.filter((c): c is FakeEl => c.nodeType === 1);
-    },
-    style: Object.assign({} as Record<string, string>, {
-      setProperty(k: string, v: string) {
-        el.style[k] = v;
-      },
-      removeProperty(k: string) {
-        delete el.style[k];
-      },
-    }),
-    dataset: {},
-    ownerDocument: doc,
-    parentNode: null,
-    offsetParent: {},
-    _attrs: new Map(),
-    _listeners: new Map(),
-    setAttribute(k, v) {
-      el._attrs.set(k, String(v));
-      if (k === 'id') el.id = String(v);
-      if (k === 'class') el.className = String(v);
-    },
-    getAttribute(k) {
-      if (k === 'id') return el.id || null;
-      if (k === 'class') return el.className || null;
-      return el._attrs.get(k) ?? null;
-    },
-    removeAttribute(k) {
-      el._attrs.delete(k);
-      if (k === 'id') el.id = '';
-      if (k === 'class') el.className = '';
-    },
-    hasAttribute(k) {
-      return el._attrs.has(k);
-    },
-    addEventListener(t, fn) {
-      if (!el._listeners.has(t)) el._listeners.set(t, new Set());
-      el._listeners.get(t)!.add(fn);
-    },
-    removeEventListener(t, fn) {
-      el._listeners.get(t)?.delete(fn);
-    },
-    dispatchEvent(ev) {
-      ev.target ??= el;
-      let cur: FakeNode | null = el;
-      while (cur) {
-        ev.currentTarget = cur;
-        const map = (cur as FakeEl)._listeners;
-        if (map) {
-          for (const fn of [...(map.get(ev.type as string) ?? [])]) fn.call(cur, ev);
-        }
-        cur = cur.parentNode;
-      }
-      if (ev.bubbles) {
-        ev.currentTarget = doc;
-        for (const fn of [...(doc._listeners.get(ev.type as string) ?? [])]) fn.call(doc, ev);
-      }
-      return true;
-    },
-    click() {
-      el.dispatchEvent({
-        type: 'click',
-        bubbles: true,
-        cancelable: true,
-        preventDefault() {},
-        stopPropagation() {},
-      });
-    },
-    focus() {
-      doc.activeElement = el;
-    },
-    contains(other) {
-      let c = other;
-      while (c) {
-        if (c === el) return true;
-        c = c.parentNode;
-      }
-      return false;
-    },
-    querySelectorAll(sel) {
-      const parts = sel.split(',').map((s) => s.trim());
-      return walkEls(el, (n) => parts.some((p) => matchesSimple(n, p))).filter((n) => n !== el);
-    },
-    querySelector(sel) {
-      return el.querySelectorAll(sel)[0] ?? null;
-    },
-    appendChild(c) {
-      if (c.parentNode && c.parentNode.nodeType === 1) (c.parentNode as FakeEl).removeChild(c);
-      c.parentNode = el;
-      el.childNodes.push(c);
-      return c;
-    },
-    insertBefore(c, ref) {
-      if (c.parentNode && c.parentNode.nodeType === 1) (c.parentNode as FakeEl).removeChild(c);
-      c.parentNode = el;
-      const i = ref ? el.childNodes.indexOf(ref) : -1;
-      if (i >= 0) el.childNodes.splice(i, 0, c);
-      else el.childNodes.push(c);
-      return c;
-    },
-    removeChild(c) {
-      c.parentNode = null;
-      el.childNodes = el.childNodes.filter((x) => x !== c);
-      return c;
-    },
-    get firstChild() {
-      return el.childNodes[0] ?? null;
-    },
-    get textContent() {
-      return el.childNodes
-        .map((c) =>
-          c.nodeType === 3
-            ? ((c as { nodeType: 3; data: string; nodeValue?: string }).nodeValue ?? (c as { nodeType: 3; data: string }).data)
-            : c.nodeType === 1
-              ? (c as FakeEl).textContent
-              : '',
-        )
-        .join('');
-    },
-    set textContent(v) {
-      el.childNodes = v ? [{ nodeType: 3, data: String(v), parentNode: el, ownerDocument: doc }] : [];
-    },
-  };
-  return el;
-}
-
-function createFakeDoc(): FakeDoc {
-  const doc: FakeDoc = {
-    nodeType: 9,
-    defaultView: globalThis,
-    documentElement: null as unknown as FakeEl,
-    head: null as unknown as FakeEl,
-    body: null as unknown as FakeEl,
-    parentNode: null,
-    visibilityState: 'visible',
-    activeElement: null,
-    _listeners: new Map(),
-    createElement: (t) => makeEl(t, doc),
-    createElementNS: (_ns, t) => makeEl(t, doc),
-    createTextNode: (t) => ({ nodeType: 3, data: String(t), nodeValue: String(t), parentNode: null, ownerDocument: doc }),
-    createComment: (t) => ({ nodeType: 8, data: t, parentNode: null, ownerDocument: doc }),
-    addEventListener(t, fn) {
-      if (!doc._listeners.has(t)) doc._listeners.set(t, new Set());
-      doc._listeners.get(t)!.add(fn);
-    },
-    removeEventListener(t, fn) {
-      doc._listeners.get(t)?.delete(fn);
-    },
-    getElementById(id) {
-      return walkEls(doc.documentElement, (el) => el.id === id)[0] ?? null;
-    },
-    querySelectorAll(sel) {
-      const parts = sel.split(',').map((s) => s.trim());
-      return walkEls(doc.documentElement, (el) => parts.some((p) => matchesSimple(el, p)));
-    },
-    querySelector(sel) {
-      return doc.querySelectorAll(sel)[0] ?? null;
-    },
-  };
-  doc.documentElement = makeEl('html', doc);
-  doc.head = makeEl('head', doc);
-  doc.body = makeEl('body', doc);
-  doc.documentElement.appendChild(doc.head);
-  doc.documentElement.appendChild(doc.body);
-  return doc;
-}
+import { createFakeDoc, walkEls, type FakeDoc, type FakeEl } from '../test/fakeDom';
 
 
 // ---------- hoisted in-memory backends for localDb, keyStore, Firestore, Auth, push ----------
@@ -982,8 +732,6 @@ describe('guest data on a device signed in to a locked account', () => {
   });
 });
 
-// ---------- regression tests for the second review ----------
-
 /** Another tab of this browser, on the device-key channel. */
 async function fromOtherTab(msg: { uid: string; forgot?: string }) {
   const ch = new BroadcastChannel('medtracker-keys');
@@ -1092,21 +840,6 @@ describe('locking while other tabs keep going', () => {
     expect(state.sealed.has(`${USER_ID}|${bundle.meta.keyId}`)).toBe(true);
     await unlockWith(PASS);
     expect(text()).toContain('Lisinopril');
-  });
-
-  // Finding 4: if this device's copy can't be encrypted, the key isn't forgotten and it stays unlocked.
-  it("forgetting the key fails safely if the copy can't be encrypted", async () => {
-    const { storeSealed } = await import('./localDb');
-    vi.mocked(storeSealed).mockRejectedValue(new Error('QuotaExceededError'));
-    await mountApp();
-    await forgetKeyHere();
-    await until(() => text().includes("couldn't encrypt this device's copy"));
-    expect(state.deviceKeys.has(UID)).toBe(true);
-    expect(text()).toContain("couldn't encrypt this device's copy");
-    expect(text()).toContain('Lisinopril'); // still unlocked, and shown again
-    expect(text()).not.toContain('Unlock cloud sync');
-    expect(state.accounts.get(USER_ID)?.medications.map((m) => m.name)).toEqual(['Lisinopril']);
-    expect(state.sealed.size).toBe(0);
   });
 
   // Finding 8: while encrypting, a neutral "Locking…" screen, not the unlocked settings.
@@ -1272,8 +1005,6 @@ describe('the sign-out dialog when the account locks', () => {
   });
 });
 
-// ---------- regression tests for the third review ----------
-
 /** Send a `meta/crypto` snapshot to the listeners (as if it had changed in the cloud). */
 async function pushMeta(data: Record<string, unknown> | undefined, fromCache = false) {
   if (data) state.metaDocs.set(UID, data);
@@ -1302,14 +1033,7 @@ async function fromAccountMenu(label: string) {
 
 /** Mount just the store (no App), for what it does with edits. */
 async function mountStore() {
-  const { useAppData } = await import('./store');
-  const ref: { api: ReturnType<typeof useAppData> | null } = { api: null };
-  function Probe() {
-    ref.api = useAppData(USER_ID, UID);
-    return null;
-  }
-  root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
-  await act(async () => root!.render(React.createElement(Probe)));
+  const ref = await mountStoreNow();
   await until(() => !!ref.api?.loaded);
   return ref;
 }
@@ -1509,18 +1233,8 @@ describe('cloud sync that cannot be reached or read (B)', () => {
   it('the unlock itself is refused once the settings it went by are no longer readable', async () => {
     await encryptedAccount();
     state.accounts.set(USER_ID, { version: 1, medications: [sampleMed()], doseLogs: [] });
-    const ref = await (async () => {
-      const { useAppData } = await import('./store');
-      const r: { api: ReturnType<typeof useAppData> | null } = { api: null };
-      function Probe() {
-        r.api = useAppData(USER_ID, UID);
-        return null;
-      }
-      root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
-      await act(async () => root!.render(React.createElement(Probe)));
-      await until(() => r.api?.syncStatus?.lock === 'locked');
-      return r;
-    })();
+    const ref = await mountStoreNow();
+    await until(() => ref.api?.syncStatus?.lock === 'locked');
     await pushMeta({ v: 2, keyId: 'k2' });
     expect(ref.api!.syncStatus?.lock).toBe('checking');
     await expect(ref.api!.syncControls!.unlock(PASS, 'passphrase')).rejects.toThrow();
@@ -1656,7 +1370,12 @@ describe('dialogs when the account locks or opens (D)', () => {
     await mountApp();
     await forgetKeyHere();
     await until(() => text().includes("couldn't encrypt this device's copy"));
+    expect(state.deviceKeys.has(UID)).toBe(true);
+    expect(text()).toContain("couldn't encrypt this device's copy");
     expect(text()).toContain('Lisinopril');
+    expect(text()).not.toContain('Unlock cloud sync');
+    expect(state.accounts.get(USER_ID)?.medications.map((m) => m.name)).toEqual(['Lisinopril']);
+    expect(state.sealed.size).toBe(0);
     expect(text()).not.toContain('End-to-end encryption is on.');
     expect(dialogs()).toHaveLength(0); // not behind a dialog
     expect(buttons('Forget key on this device')).toHaveLength(0);
@@ -1706,8 +1425,6 @@ describe('an edit still being saved when sync stops (review)', () => {
     expect(queued().map((q) => q.ref.id)).toContain('m2');
   });
 });
-
-// ---------- regression tests for the fourth review ----------
 
 /**
  * Web Locks for loading, locking and unlocking this device's copy (one at a time per account, in

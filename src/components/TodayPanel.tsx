@@ -111,10 +111,8 @@ function dueTimes(open: Dose[], now: Date): string {
   return new Set(open.map((d) => d.at.getTime())).size === 2 ? `${first} and ${last}` : `${first} to ${last}`;
 }
 
-/** The next dose: today's first, else the soonest of any medication. */
-function nextUp({ meds, logs, now }: Pick<Props, 'meds' | 'logs' | 'now'>, today: Dose[]): { text: string; name: string } | null {
-  const later = today.find((d) => d.status === 'upcoming');
-  if (later) return { text: `at ${formatClock(later.at)}`, name: later.med.name };
+/** The soonest upcoming dose across all medications (shown once today's doses are all done). */
+function nextUp({ meds, logs, now }: Pick<Props, 'meds' | 'logs' | 'now'>): { text: string; name: string } | null {
   let next: Dose | null = null;
   for (const m of meds) {
     const d = nextDoseFor(m, logs, now);
@@ -129,7 +127,7 @@ export const TodayPanel = memo(function TodayPanel({ meds, logs, now, onLog, onU
   const today = useMemo(() => dosesForDay(meds, logs, now, now), [meds, logs, now]);
   const doses = useMemo(() => [...lateDoses(meds, logs, now), ...today], [meds, logs, now, today]);
   // (Only shown when nothing is left today.)
-  const next = useMemo(() => (doses.every(isDone) ? nextUp({ meds, logs, now }, doses) : null), [meds, logs, now, doses]);
+  const next = useMemo(() => (doses.every(isDone) ? nextUp({ meds, logs, now }) : null), [meds, logs, now, doses]);
   // Doses that share a reminder notification are one group. Groups never change places.
   const groups = useMemo(
     () => splitIntoWindows(doses, (d) => d.at.getTime()).map((list) => ({ key: idOf(list[0]), list, state: groupState(list) })),

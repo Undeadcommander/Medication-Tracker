@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   cleanLabelText,
+  fetchDrugInfo,
   firstSentence,
   mapOpenFdaLabel,
   mapRelatedResponse,
@@ -13,6 +14,7 @@ import {
   splitRxTermsName,
   truncateAtSentence,
 } from './drugLookup';
+import { validateMedication } from './mergeData';
 
 describe('parseStrengthLabel', () => {
   it.each([
@@ -235,5 +237,51 @@ describe('openFDA mapper', () => {
     expect(mapOpenFdaLabel({ error: { code: 'NOT_FOUND' } })).toBeNull();
     expect(mapOpenFdaLabel({ results: [] })).toBeNull();
     expect(mapOpenFdaLabel(null)).toBeNull();
+  });
+
+  it('D06-B1: clamps overly long openFDA generic names so saved medications pass validation', async () => {
+    const longGeneric = 'INGREDIENT '.repeat(25).trim(); // >250 chars
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('api.fda.gov')) {
+          return {
+            ok: true,
+            json: async () => ({
+              results: [{ openfda: { generic_name: [longGeneric], brand_name: ['BRAND '.repeat(40).trim()] } }],
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({ idGroup: {} }) };
+      }),
+    );
+    try {
+      const info = await fetchDrugInfo('LongComboMed');
+      expect(info.genericName!.length).toBeLessThanOrEqual(200);
+      expect(info.brandNames[0].length).toBeLessThanOrEqual(200);
+      const med = validateMedication(
+        {
+          id: 'm-long',
+          name: 'LongComboMed',
+          dosage: '10 mg',
+          color: '#0f766e',
+          schedule: { preset: 'daily', useSpecificTimes: true, times: ['08:00'], startDate: '2026-01-01' },
+          notificationsEnabled: true,
+          drugInfo: info,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        'med',
+      );
+      expect(med.drugInfo?.genericName).toBe(info.genericName);
+      // Already-saved records with >200-char genericName (up to 500) still validate for export/sync recovery.
+      const legacy = validateMedication(
+        { ...med, drugInfo: { ...info, genericName: 'A'.repeat(300) } },
+        'med',
+      );
+      expect(legacy.drugInfo?.genericName).toHaveLength(300);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

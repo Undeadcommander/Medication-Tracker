@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { describeKeyError, type PreparedKeyChange, type SyncHandle, type SyncStatus } from '../lib/sync';
 import { looksLikeRecoveryKey, MIN_SYNC_PASSPHRASE_LENGTH, SyncCryptoError } from '../lib/syncCrypto';
+import { downloadFile } from '../lib/vault';
 import { Alert, Icon } from './Icon';
 import { Pane } from './Pane';
 import { CopyButton, PassphraseFields, usePassphrasePair } from './PassphraseFields';
@@ -20,10 +21,6 @@ interface Props {
   /** Open on this (after unlocking inline). */
   initialView?: 'recovered' | 'setup-done';
 }
-
-// ---------------------------------------------------------------------------------------------
-// Pieces
-// ---------------------------------------------------------------------------------------------
 
 const PASSPHRASE_HINT = "You'll need it to unlock Dosely on a new device.";
 
@@ -52,15 +49,7 @@ function printRecoveryKey(key: string) {
 
 function downloadRecoveryKey(key: string) {
   const text = `Dosely recovery key\n\n${key}\n\nThis key unlocks your encrypted Dosely cloud sync if you forget your sync passphrase.\nKeep it somewhere safe and private.\n`;
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'dosely-recovery-key.txt';
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  downloadFile(text, 'dosely-recovery-key.txt', 'text/plain');
 }
 
 function RecoveryKeyCard({ recoveryKey }: { recoveryKey: string }) {
@@ -87,10 +76,6 @@ function ErrorAlert({ error }: { error: string | null }) {
     </Alert>
   ) : null;
 }
-
-// ---------------------------------------------------------------------------------------------
-// Dialog
-// ---------------------------------------------------------------------------------------------
 
 type View =
   | { kind: 'main' }
@@ -163,7 +148,6 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     }
   }
 
-  // ---- actions ----
   const onSetup = async (e: FormEvent) => {
     e.preventDefault();
     if (!newPass.valid) return;
@@ -267,7 +251,6 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     }
   };
 
-  // ---- render ----
   const formId = `${id}-form`;
   let title = 'Cloud encryption';
   let body: ReactNode;

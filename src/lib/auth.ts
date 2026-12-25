@@ -75,10 +75,6 @@ function loadFirebase(): Promise<Loaded> {
   return loadPromise;
 }
 
-function getFirebaseAuth(): Promise<Auth> {
-  return loadFirebase().then((x) => x.auth);
-}
-
 /** The shared Firebase app (and its signed-in Auth), for cloud sync. */
 export function getFirebaseApp(): Promise<{ app: FirebaseApp; auth: Auth }> {
   return loadFirebase().then(({ app, auth }) => ({ app, auth }));
@@ -239,10 +235,9 @@ export function watchAuth(cb: (user: User | null) => void): () => void {
   if (!FIREBASE_CONFIGURED) return () => {};
   let unsub: (() => void) | null = null;
   let cancelled = false;
-  getFirebaseAuth()
-    .then(async (auth) => {
-      const { onAuthStateChanged } = await import('firebase/auth');
-      if (!cancelled) unsub = onAuthStateChanged(auth, (fb) => cb(fb ? toUser(fb) : null));
+  loadFirebase()
+    .then(({ auth, mod }) => {
+      if (!cancelled) unsub = mod.onAuthStateChanged(auth, (fb) => cb(fb ? toUser(fb) : null));
     })
     .catch(() => {
       /* offline or misconfigured: keep the cached session */
@@ -288,8 +283,8 @@ export function clearSession(): void {
 export async function signOut(user: User): Promise<void> {
   clearSession();
   if (user.provider === 'google' && FIREBASE_CONFIGURED) {
-    const [auth, { signOut: fbSignOut }] = await Promise.all([getFirebaseAuth(), import('firebase/auth')]);
-    await fbSignOut(auth);
+    const { auth, mod } = await loadFirebase();
+    await mod.signOut(auth);
   }
 }
 
