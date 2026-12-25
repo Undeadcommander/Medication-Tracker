@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
 import '../styles/dialogs.css';
 import { animatesOut } from '../lib/leave';
+import { paneAnimatesOut } from '../lib/paneMotion';
 import { Icon } from './Icon';
 
 /**
@@ -22,7 +23,7 @@ export function Pane({
   back?: boolean;
   /** What a pane opened from this one gives as its `from`. */
   name?: string;
-  /** The `name` of the pane it was opened from and closes to: it slides off that one (see src/lib/leave.ts). */
+  /** The `name` of the pane it was opened from and closes to: it slides off that one (see src/lib/paneMotion.ts). */
   from?: string;
   /** Used in place of the title bar (it must hold an element with `titleId`, to be focused). */
   header?: (titleId: string) => ReactNode;
@@ -30,7 +31,7 @@ export function Pane({
 }) {
   const titleId = useId();
   const ref = useRef<HTMLElement>(null);
-  useLayoutEffect(() => animatesOut(ref.current), []);
+  useLayoutEffect(() => paneAnimatesOut(ref.current), []);
   useEffect(() => {
     const pane = ref.current;
     const previous = document.activeElement as HTMLElement | null;

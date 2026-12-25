@@ -14,7 +14,7 @@ body {
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
 }
-/* (Not on the body as well: that would cover .leaving-pane.is-under.) */
+/* (Not on the body as well: that would cover .leaving-pane.is-under in dialogs.css.) */
 html {
   background: var(--bg);
 }
@@ -449,12 +449,6 @@ textarea.input {
     transform: translateY(40px);
   }
 }
-@keyframes pane {
-  from {
-    opacity: 0;
-    transform: translateX(16px);
-  }
-}
 /* A copy of something that just closed (see src/lib/leave.ts): its entrance, backwards. */
 [data-leaving],
 [data-leaving] > .modal {
@@ -467,20 +461,6 @@ textarea.input {
   pointer-events: none;
 }
 [data-leaving] :not(.modal, .spinner) {
-  animation: none;
-}
-.leaving-pane {
-  position: absolute;
-  top: 0;
-  left: 0;
-  z-index: 1;
-  overflow: hidden;
-  border-radius: var(--radius);
-  animation: pane var(--open);
-}
-/* Another pane opens on top of it: it stays where it is until it's covered. */
-.leaving-pane.is-under {
-  z-index: -1;
   animation: none;
 }
 

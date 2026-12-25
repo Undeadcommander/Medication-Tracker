@@ -17,6 +17,7 @@ import type { MedFormDraft } from './components/MedForm';
 import { MedIcon } from './components/MedIcon';
 import { MedGrid } from './components/MedTile';
 import { TodayPanel } from './components/TodayPanel';
+import { staysUnder } from './lib/leave';
 import { startBackButton, useBackButton } from './lib/useBackButton';
 import { clearSession, completeRedirectSignIn, lastSignInAttempt, loadSession, saveSession, signOut, watchAuth, type User } from './lib/auth';
 import { encryptionMarker } from './lib/encryptionMarker';
@@ -1111,6 +1112,8 @@ function Tracker({
         </main>
       ) : (
         <main className="content is-open" key="open" data-show={showMain ? 'main' : 'today'}>
+          {/* First, so that when a pane opens it goes before anything else on the page has changed. */}
+          {!showPane && <span ref={staysUnder} hidden />}
           <div className="alerts">
             {lockAlert}
             {settingsAlert}

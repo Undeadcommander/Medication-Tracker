@@ -1157,7 +1157,8 @@
 
 @media (max-width: 560px) {
   .topbar {
-    position: static;
+    /* Scrolls away with the page (not sticky), while keeping z-index: 20 above .leaving-pane. */
+    position: relative;
   }
   .topbar-in {
     height: 60px;

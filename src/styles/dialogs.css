@@ -5,6 +5,62 @@
   animation: pane var(--open) ease-out;
   overflow-wrap: anywhere;
 }
+@media (max-width: 760px) {
+  .pane {
+    animation: tile var(--tile) var(--ease);
+  }
+}
+@keyframes pane {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+/* A copy of a pane that just closed, or of what one opens over (see src/lib/paneMotion.ts). */
+.leaving-pane {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  overflow: hidden;
+  border-radius: var(--radius);
+  animation: pane var(--open);
+}
+/* Another pane opens on top of it: it stays where it is until it's covered. */
+.leaving-pane.is-under {
+  z-index: -1;
+  animation: none;
+}
+/* On a phone a pane covers most of the page: see-through, their text would run together. It slides in
+   from beyond the edge of the screen instead, a solid tile over the page it opens from. That page
+   fades meanwhile where the tile doesn't cover it. */
+@keyframes tile {
+  from {
+    transform: translateX(calc(100% + 2 * var(--gutter)));
+  }
+}
+@media (max-width: 760px) {
+  .content {
+    /* (The padding on the right edge it enters from, as in app.css.) */
+    --gutter: max(clamp(16px, 2.5vw, 32px), env(safe-area-inset-right));
+    overflow-x: clip;
+  }
+  /* (Its shadow isn't animated: that would redraw the tile for every frame.) */
+  .leaving-pane {
+    animation-name: tile;
+    box-shadow: var(--shadow);
+  }
+  .leaving-pane[data-leaving] {
+    animation-duration: var(--tile) !important;
+    /* (--ease, turned around: played backwards it also starts fast and slows down.) */
+    animation-timing-function: cubic-bezier(0.7, 0, 0.8, 0.2) !important;
+  }
+  .leaving-pane.is-under[data-leaving] {
+    box-shadow: none;
+    animation-name: fade;
+    animation-timing-function: linear !important;
+  }
+}
 .pane-head {
   display: flex;
   align-items: center;
