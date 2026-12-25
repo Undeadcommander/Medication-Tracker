@@ -27,9 +27,13 @@ export function startScrollbar() {
   let track = 0;
   let thumbSize = 0;
   const place = () => {
-    const t = thumbFor(track, page.clientHeight, page.scrollHeight, window.scrollY);
+    const y = window.scrollY;
+    const t = thumbFor(track, page.clientHeight, page.scrollHeight, y);
     bar.classList.toggle('is-needed', Boolean(t));
     if (!t) return;
+    // During iOS rubber-banding the header moves down over the fixed thumb.
+    // Clip the gap above it so the thumb doesn't appear split in two.
+    bar.style.clipPath = y < 0 ? `inset(${-y}px 0 0)` : '';
     thumbSize = t.size;
     thumb.style.height = `${t.size}px`;
     thumb.style.transform = `translateY(${t.at}px)`;
