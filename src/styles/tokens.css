@@ -43,6 +43,8 @@
   --radius: 14px;
   --radius-sm: 10px;
   --ease: cubic-bezier(0.2, 0.8, 0.3, 1);
+  /* How long a view takes to open, and to close (LEAVE_MS in src/lib/leave.ts is the same). */
+  --open: 0.12s;
   --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }

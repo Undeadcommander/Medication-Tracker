@@ -2,7 +2,7 @@
 .pane {
   min-width: 0;
   padding: 24px 26px;
-  animation: pane 0.2s var(--ease);
+  animation: pane var(--open) ease-out;
   overflow-wrap: anywhere;
 }
 .pane-head {

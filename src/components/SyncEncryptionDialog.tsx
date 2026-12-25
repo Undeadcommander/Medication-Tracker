@@ -613,7 +613,14 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
   }
   const nested = view.kind !== 'main' && view.kind !== 'setup-done' && view.kind !== 'recovered';
   return (
-    <Pane key={view.kind} title={title} onClose={nested ? back : close} back={nested}>
+    <Pane
+      key={view.kind}
+      title={title}
+      name={`encryption:${view.kind}`}
+      from={nested ? 'encryption:main' : undefined}
+      onClose={nested ? back : close}
+      back={nested}
+    >
       {content}
     </Pane>
   );

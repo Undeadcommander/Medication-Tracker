@@ -5,7 +5,7 @@
 // clicked, focused or read out, and it holds no ids or names, so nothing mistakes it for the real one.
 // It lives inside the page's content, so locking the device takes it away along with the rest.
 
-const LEAVE_MS = 160;
+const LEAVE_MS = 120; // (`--open` in tokens.css)
 const GHOST = 'data-leaving';
 
 /** Like `querySelectorAll` on the document, without what's only fading away. */
@@ -37,6 +37,11 @@ function collapse(node: HTMLElement, ghost: HTMLElement) {
   );
 }
 
+/** Whether `next` is the pane that `closed` was opened from, and not just another one shown instead. */
+export function goesBackTo(closed: DOMStringMap, next: DOMStringMap): boolean {
+  return closed.from !== undefined && closed.from === next.pane;
+}
+
 /** The part of a pane that's on screen, laid over the view that takes its place. */
 function overlay(node: HTMLElement, ghost: HTMLElement): { box: HTMLElement; place: () => void } | null {
   const host = node.closest('.content');
@@ -52,8 +57,11 @@ function overlay(node: HTMLElement, ghost: HTMLElement): { box: HTMLElement; pla
   box.append(ghost);
   host.append(box);
   const place = () => {
-    // Another pane coming in over it: it only fades. Going back to the list: it leaves the way it came.
-    if (openElements('.pane, .pane-loading').length) box.classList.add('is-replaced');
+    const next = openElements('.pane, .pane-loading')[0] as HTMLElement | undefined;
+    // Going back to the pane it was opened from: that one is just there, and this one slides off it.
+    if (next && goesBackTo(node.dataset, next.dataset)) next.style.animation = 'none';
+    // Going on to another: the new one slides in over this one.
+    else if (next) box.classList.add('is-under');
     box.style.animation = 'none';
     const now = box.getBoundingClientRect(); // (the page may have scrolled meanwhile)
     box.style.animation = '';

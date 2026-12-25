@@ -258,7 +258,7 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
 
   if (scheduleOnly && initial) {
     return (
-      <Pane title={`Change schedule: ${initial.name}`} onClose={close} back>
+      <Pane title={`Change schedule: ${initial.name}`} onClose={close} back from={`med:${initial.id}`}>
         {leaveBar}
         <form className="stack med-form schedule-form" onSubmit={submit} noValidate>
           <ScheduleEditor
@@ -324,7 +324,7 @@ export function MedForm({ initial, logs, existingCount, onSave, onClose, schedul
   );
 
   return (
-    <Pane title={initial ? `Edit ${initial.name}` : 'Add medication'} onClose={close}>
+    <Pane title={initial ? `Edit ${initial.name}` : 'Add medication'} onClose={close} from={initial && `med:${initial.id}`}>
       {leaveBar}
       <form className="stack med-form" onSubmit={submit} noValidate>
         <div className="field">

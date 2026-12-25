@@ -75,7 +75,7 @@
 .stack.form-more {
   gap: 18px;
   padding: 4px 0 20px;
-  animation: drop 0.16s ease-out;
+  animation: drop var(--open) ease-out;
 }
 .colors {
   display: flex;
@@ -200,7 +200,7 @@
   border-radius: 12px;
   background: var(--surface);
   box-shadow: var(--shadow-lg);
-  animation: drop 0.16s ease-out;
+  animation: drop var(--open) ease-out;
 }
 .select-list {
   inset-inline: 0;
@@ -347,7 +347,7 @@
   padding: 16px;
   border-radius: 12px;
   background: var(--surface-2);
-  animation: drop 0.16s ease-out;
+  animation: drop var(--open) ease-out;
 }
 .sched-repeat,
 .sched-units,
@@ -631,7 +631,7 @@
   color: var(--danger-soft-text);
   font-size: 0.9375rem;
   line-height: 1.3125rem;
-  animation: drop 0.16s ease-out;
+  animation: drop var(--open) ease-out;
 }
 .confirm-bar strong {
   flex: 1 1 200px;

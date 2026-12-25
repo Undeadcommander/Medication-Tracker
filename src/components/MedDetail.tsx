@@ -135,6 +135,7 @@ export function MedDetail({ med, logs, now, backTo, onClose, onEdit, onChangeSch
   return (
     <Pane
       title={med.name}
+      name={`med:${med.id}`}
       onClose={onClose}
       header={(titleId) => (
         <>

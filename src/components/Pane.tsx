@@ -11,6 +11,8 @@ export function Pane({
   title,
   onClose,
   back = false,
+  name,
+  from,
   header,
   children,
 }: {
@@ -18,6 +20,10 @@ export function Pane({
   onClose: () => void;
   /** Leads back to another pane: an arrow before the title instead of a cross after it. */
   back?: boolean;
+  /** What a pane opened from this one gives as its `from`. */
+  name?: string;
+  /** The `name` of the pane it was opened from and closes to: it slides off that one (see src/lib/leave.ts). */
+  from?: string;
   /** Used in place of the title bar (it must hold an element with `titleId`, to be focused). */
   header?: (titleId: string) => ReactNode;
   children: ReactNode;
@@ -40,6 +46,8 @@ export function Pane({
     <section
       ref={ref}
       className="pane card"
+      data-pane={name}
+      data-from={from}
       aria-labelledby={titleId}
       onKeyDown={(e) => {
         // (A menu or picker open inside handles its own Escape first.)

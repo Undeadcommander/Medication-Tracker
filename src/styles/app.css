@@ -479,7 +479,7 @@
   padding: 10px;
   border-radius: 16px;
   box-shadow: var(--shadow-lg);
-  animation: drop 0.16s ease-out;
+  animation: drop var(--open) ease-out;
 }
 .account-identity {
   padding: 8px 12px 14px;
