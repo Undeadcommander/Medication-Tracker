@@ -113,6 +113,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
   const go = (v: View) => {
     opRef.current += 1;
     setView(v);
+    newPass.clear(); // a passphrase started in one view isn't for the next
     setConfirmForget(false);
     setError(null);
     setSaved(false);
@@ -125,7 +126,6 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
 
   const back = () => {
     if (busy) return;
-    newPass.clear();
     setResetText('');
     go({ kind: 'main' });
   };
@@ -153,7 +153,6 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     if (!newPass.valid) return;
     const prepared = await run('Creating your keys…', () => controls!.prepareSetup(newPass.pass));
     if (prepared) {
-      newPass.clear();
       go({ kind: 'setup-key', prepared });
     }
   };
@@ -213,7 +212,6 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
       return true;
     });
     if (ok) {
-      newPass.clear();
       go({ kind: 'main' });
       setNotice('Passphrase changed. Use the new one to unlock other devices. Devices that are already unlocked stay unlocked.');
     }
@@ -245,7 +243,6 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
     if (!newPass.valid || resetText.trim().toUpperCase() !== 'RESET') return;
     const prepared = await run('Creating new keys…', () => controls!.prepareReset(newPass.pass));
     if (prepared) {
-      newPass.clear();
       setResetText('');
       go({ kind: 'reset-key', prepared });
     }
@@ -349,7 +346,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
           </>
         )}
         <form id={formId} className="ei-form" onSubmit={onChangePass} autoComplete="off">
-          <PassphraseFields p={newPass} label="New sync passphrase" hint={PASSPHRASE_HINT} />
+          <PassphraseFields p={newPass} label="New sync passphrase" hint={PASSPHRASE_HINT} busy={!!busy} />
         </form>
         {busyNote}
         <ErrorAlert error={error} />
@@ -374,7 +371,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
           only on another device, or only in the cloud, is lost. Other devices will need the new passphrase.
         </Alert>
         <form id={formId} className="ei-form" onSubmit={onReset} autoComplete="off">
-          <PassphraseFields p={newPass} label="New sync passphrase" hint={PASSPHRASE_HINT} />
+          <PassphraseFields p={newPass} label="New sync passphrase" hint={PASSPHRASE_HINT} busy={!!busy} />
           <div className="field">
             <label htmlFor={`${id}-reset`}>Type RESET to confirm</label>
             <input
@@ -434,7 +431,7 @@ export function SyncEncryptionDialog({ status, controls, onClose, inline = false
           them. You'll enter your sync passphrase once on each new device.
         </p>
         <form id={formId} className="ei-form" onSubmit={onSetup} autoComplete="off">
-          <PassphraseFields p={newPass} label="Choose a sync passphrase" hint={PASSPHRASE_HINT} />
+          <PassphraseFields p={newPass} label="Choose a sync passphrase" hint={PASSPHRASE_HINT} busy={!!busy} />
         </form>
         <p className="field-hint">
           Until you do this, your data stays on this device only. If you lose both the passphrase and the recovery key

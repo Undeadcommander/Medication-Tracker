@@ -584,7 +584,7 @@ async function requireStrongEnough(passphrase: string): Promise<void> {
   } catch {
     throw new SyncCryptoError('strength-unavailable');
   }
-  if (strength.score < 1) throw new SyncCryptoError('weak-passphrase');
+  if (strength.level !== 'strong') throw new SyncCryptoError('weak-passphrase');
 }
 
 export function describeKeyError(e: unknown): string {

@@ -41,7 +41,7 @@ const MESSAGES: Record<SyncCryptoErrorCode, string> = {
   'invalid-recovery-key': "That doesn't look like a recovery key. Check for typos: it has 7 groups of 4 letters and digits.",
   corrupt: "The account's encryption settings in the cloud are damaged and can't be read.",
   unsupported: 'This account was set up by a newer version of Dosely. Reload the app to update it.',
-  'weak-passphrase': 'Choose a longer, harder-to-guess passphrase.',
+  'weak-passphrase': 'That passphrase is too easy to guess. Use three or more unrelated words, or let Dosely generate one.',
   'strength-unavailable': "The passphrase strength check couldn't be loaded, so the passphrase can't be accepted. Check your connection and try again.",
   'already-set-up': 'Encryption was just set up for this account on another device. Unlock with that passphrase instead.',
   'changed-elsewhere': 'The encryption settings were changed on another device at the same time. Please try again.',

@@ -25,7 +25,7 @@ close and reopen it to get the latest version.
 | Someone reads the cloud copy | Medications and dose history are encrypted on the device with AES-256-GCM before upload. The key is stored in the cloud only in encrypted form, locked by the passphrase (PBKDF2-SHA-256, 600,000 rounds) and by a random 128-bit recovery key. |
 | Encrypted data is altered or swapped | Each item is tied to its account and its place in the database. Altered, moved or unencrypted items are skipped, and the device keeps its own copy. |
 | Another user opens your data | [Firestore rules](firebase/firestore.rules) limit each account to its own documents and refuse new medications and doses that aren't encrypted. |
-| Someone gets a backup file | Backups are encrypted with their own passphrase. Very weak passphrases are refused. |
+| Someone gets a backup file | Backups are encrypted with their own passphrase. Only passphrases rated Strong are accepted for new ones. |
 | Someone sees a notification | The text is generic and never names a medication. |
 | The reminder server is breached | It stores push subscriptions, reminder times and random medication IDs. It never receives names, doses or accounts. |
 | The reminder server is abused | It sends only to known push services, and limits request size, requests per address, pushes per device and daily database use. New devices have a separate, smaller share, which makes it much harder to stop other people's reminders. |

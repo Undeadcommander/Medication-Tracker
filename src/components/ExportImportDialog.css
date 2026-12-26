@@ -90,15 +90,13 @@
   background: var(--edge);
   transition: background-color 0.2s;
 }
-.ei-meter[data-score='0'] span.on {
+.ei-meter[data-level='easy'] span.on {
   background: var(--danger);
 }
-.ei-meter[data-score='1'] span.on,
-.ei-meter[data-score='2'] span.on {
+.ei-meter[data-level='almost'] span.on {
   background: var(--warning-mark);
 }
-.ei-meter[data-score='3'] span.on,
-.ei-meter[data-score='4'] span.on {
+.ei-meter[data-level='strong'] span.on {
   background: var(--success);
 }
 .ei-meter-label {
@@ -106,6 +104,17 @@
   text-align: right;
 }
 
+.ei-choose {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ei-choose .btn {
+  min-height: 48px;
+}
+.ei-choose .field-hint {
+  margin-bottom: 6px;
+}
 .ei-generated,
 .enc-recovery {
   padding: 18px;

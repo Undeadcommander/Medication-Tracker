@@ -318,12 +318,14 @@ describe('generatePassphrase', () => {
 describe('estimatePassphraseStrength (zxcvbn, loaded on demand)', () => {
   const score = async (p: string) => (await estimatePassphraseStrength(p)).score;
 
-  it("uses the Very weak .. Very strong labels on zxcvbn's 0-4 scale", async () => {
-    expect(await estimatePassphraseStrength('')).toEqual({ score: 0, label: 'Very weak' });
-    expect(await estimatePassphraseStrength('password123')).toEqual({ score: 0, label: 'Very weak' });
-    expect(await estimatePassphraseStrength('able:acid:acorn:actor')).toEqual({ score: 1, label: 'Weak' });
-    expect(await estimatePassphraseStrength('Tr0ub4dor&3')).toEqual({ score: 2, label: 'Fair' });
-    expect(await estimatePassphraseStrength('correct horse battery staple')).toEqual({ score: 4, label: 'Very strong' });
+  it("calls only the top of zxcvbn's 0-4 scale strong", async () => {
+    expect(await estimatePassphraseStrength('')).toEqual({ score: 0, level: 'easy' });
+    expect(await estimatePassphraseStrength('password123')).toEqual({ score: 0, level: 'easy' });
+    expect(await estimatePassphraseStrength('Michael1987')).toEqual({ score: 1, level: 'easy' });
+    expect(await estimatePassphraseStrength('Summer2026!')).toEqual({ score: 2, level: 'easy' });
+    expect(await estimatePassphraseStrength('purple monkey')).toEqual({ score: 3, level: 'almost' });
+    expect(await estimatePassphraseStrength('green table lamp')).toEqual({ score: 4, level: 'strong' });
+    expect(await estimatePassphraseStrength('correct horse battery staple')).toEqual({ score: 4, level: 'strong' });
   });
 
   it('ranks obvious cases sensibly', async () => {
@@ -333,7 +335,7 @@ describe('estimatePassphraseStrength (zxcvbn, loaded on demand)', () => {
     expect(await score('Tr0ub4dor&3-xylophone!')).toBeGreaterThanOrEqual(3);
   });
 
-  it('rates decorated, patterned and listed phrases at most Fair, most of them Weak or below', async () => {
+  it('rates decorated, patterned and listed phrases at most 2, most of them 1 or below', async () => {
     const atMostFair = [
       'P@ssw0rd!2024',
       'Th1sIsMyP4ssw0rd',
@@ -380,7 +382,7 @@ describe('estimatePassphraseStrength (zxcvbn, loaded on demand)', () => {
     expect(await score('a1b2c3d4e5f6g7h8')).toBeLessThanOrEqual(1);
   });
 
-  it('rates random 20-digit strings Fair or better, nearly always', async () => {
+  it('rates random 20-digit strings 2 or better, nearly always', async () => {
     let atLeastFair = 0;
     const N = 60;
     for (let i = 0; i < N; i++) {
@@ -390,10 +392,10 @@ describe('estimatePassphraseStrength (zxcvbn, loaded on demand)', () => {
     expect(atLeastFair / N).toBeGreaterThanOrEqual(0.95);
   }, 60_000);
 
-  it('rates generated 6-word passphrases Strong or better, every time (large sample)', async () => {
+  it('rates generated 6-word passphrases strong, every time (large sample)', async () => {
     for (let i = 0; i < 3_000; i++) {
       const g = generatePassphrase(6);
-      expect(await score(g), g).toBeGreaterThanOrEqual(3);
+      expect(await score(g), g).toBe(4);
     }
   }, 60_000);
 
@@ -405,7 +407,7 @@ describe('estimatePassphraseStrength (zxcvbn, loaded on demand)', () => {
       'night-win-win-giant-verse-throw',
       'check-winter-jolly-brook-jolly-jolly',
     ]) {
-      expect(await score(g), g).toBeGreaterThanOrEqual(3);
+      expect(await score(g), g).toBe(4);
     }
     // Typed by hand with other separators, or with too few different words, it's an ordinary phrase.
     expect(await score('able:acid:acorn:actor:adapt:adult')).toBeLessThanOrEqual(1);
@@ -424,7 +426,7 @@ describe('estimatePassphraseStrength (zxcvbn, loaded on demand)', () => {
       'Blue7!Kettle#Moss',
       'xK9#mQ2$vL7!',
     ]) {
-      expect(await score(p), p).toBeGreaterThanOrEqual(3);
+      expect(await score(p), p).toBe(4);
     }
   });
 });

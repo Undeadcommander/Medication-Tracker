@@ -1936,6 +1936,8 @@ describe('sync refuses passphrases it could not rate (A)', () => {
     await until(() => ref.api?.syncStatus?.lock === 'unlocked');
     const controls = () => ref.api!.syncControls!;
     await expect(controls().changePassphrase('password123')).rejects.toMatchObject({ code: 'weak-passphrase' });
+    // Fine under the old minimum, not under the new one.
+    await expect(controls().changePassphrase('purple monkey')).rejects.toMatchObject({ code: 'weak-passphrase' });
     await expect(controls().prepareReset('password123')).rejects.toMatchObject({ code: 'weak-passphrase' });
     strengthCtl.unavailable = true;
     await expect(controls().changePassphrase(STRONG)).rejects.toMatchObject({ code: 'strength-unavailable' });

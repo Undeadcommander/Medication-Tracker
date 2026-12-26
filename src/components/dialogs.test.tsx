@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PreparedKeyChange, SyncHandle, SyncStatus } from '../lib/sync';
-import { loadStrengthChecker } from '../lib/vault';
+import { encryptVault, loadStrengthChecker } from '../lib/vault';
 
 vi.hoisted(() => {
   (globalThis as Record<string, unknown>).location = {
@@ -36,6 +36,7 @@ vi.mock('../lib/vault', async (importOriginal) => {
   const real = await importOriginal<typeof import('../lib/vault')>();
   return {
     ...real,
+    encryptVault: vi.fn(real.encryptVault),
     readVaultFile: vi.fn(async (f: { name: string }) => {
       if (vaultCtl.nextRead) {
         const p = vaultCtl.nextRead;
@@ -138,6 +139,8 @@ describe('passphrase strength check while loading (A)', () => {
     const form = () => walkEls(fakeDoc.body, (el) => el.tagName === 'FORM')[0]!;
     /** Type the passphrase into the first two inputs (passphrase, confirm). */
     const type = async (value: string) => {
+      const own = buttons("I'll choose my own")[0];
+      if (own) await act(async () => own.click());
       const inputs = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT');
       await act(async () => {
         reactProps(inputs[0]!).onChange({ target: { value } });
@@ -198,13 +201,13 @@ describe('passphrase strength check while loading (A)', () => {
       release();
       await loadStrengthChecker();
     });
-    expect(text()).toContain('Strength: Very strong');
+    expect(text()).toContain('Strong');
     expect(text()).not.toContain('Checking strength…');
     expect(submit().hasAttribute('disabled')).toBe(false);
     await unmount();
     await render(exportDialog());
     await type(PHRASE);
-    expect(text()).toContain('Strength: Very strong');
+    expect(text()).toContain('Strong');
     expect(submit().hasAttribute('disabled')).toBe(false);
   });
 });
@@ -237,6 +240,7 @@ describe('SyncEncryptionDialog regressions', () => {
       ),
     );
     await act(async () => buttons('Lost both? Start over')[0]!.click());
+    await act(async () => buttons("I'll choose my own")[0]!.click());
     const inputs = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT');
     await act(async () => {
       reactProps(inputs[0]!).onChange({ target: { value: 'correct-horse-battery-staple' } });
@@ -282,6 +286,7 @@ describe('SyncEncryptionDialog regressions', () => {
         }),
       ),
     );
+    await act(async () => buttons("I'll choose my own")[0]!.click());
     let inputs = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT');
     await act(async () => {
       reactProps(inputs[0]!).onChange({ target: { value: 'correct-horse-battery-staple' } });
@@ -320,6 +325,7 @@ describe('SyncEncryptionDialog regressions', () => {
         }),
       ),
     );
+    await act(async () => buttons("I'll choose my own")[0]!.click());
     inputs = walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT');
     await act(async () => {
       reactProps(inputs[0]!).onChange({ target: { value: 'correct-horse-battery-staple' } });
@@ -458,6 +464,129 @@ describe('SyncEncryptionDialog regressions', () => {
     expect(onUnlockedPass).toHaveBeenCalledWith(null);
   });
 
+  it('keeps the passphrase on screen while it is being used: a backup or key never gets another one than shown', async () => {
+    const phrase = () => walkEls(fakeDoc.body, (el) => el.tagName === 'CODE')[0]!.textContent;
+    const submitForm = () =>
+      act(async () => {
+        void reactProps(walkEls(fakeDoc.body, (el) => el.tagName === 'FORM')[0]!).onSubmit({ preventDefault() {} });
+      });
+    const expectFixed = async (used: string) => {
+      for (const label of ['Try different words', 'Choose my own instead']) {
+        const button = buttons(label)[0]!;
+        expect(button.hasAttribute('disabled'), label).toBe(true);
+        await act(async () => reactProps(button).onClick({}));
+        expect(phrase(), label).toBe(used);
+      }
+    };
+
+    // A backup file.
+    let finishEncrypting!: (e: Error) => void;
+    const encrypt = vi.mocked(encryptVault).mockReturnValueOnce(new Promise((_, reject) => (finishEncrypting = reject)));
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await act(async () =>
+      root!.render(
+        React.createElement(ExportImportDialog, {
+          data: { medications: [], doseLogs: [] } as never,
+          onImport: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+    await act(async () => buttons('Generate one for me')[0]!.click());
+    const forFile = phrase();
+    await submitForm();
+    expect(encrypt.mock.calls[0]![1]).toBe(forFile);
+    await expectFixed(forFile);
+    await act(async () => finishEncrypting(new Error('x')));
+    expect(buttons('Try different words')[0]!.hasAttribute('disabled')).toBe(false);
+    await act(async () => root!.unmount());
+
+    // The sync passphrase.
+    const changePassphrase = vi.fn(() => new Promise<void>(() => {}));
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await act(async () =>
+      root!.render(
+        React.createElement(SyncEncryptionDialog, {
+          status: unlockedStatus,
+          controls: { changePassphrase } as unknown as SyncHandle,
+          initialView: 'recovered',
+          onClose: () => {},
+        }),
+      ),
+    );
+    await act(async () => buttons('Generate one for me')[0]!.click());
+    const forSync = phrase();
+    await submitForm();
+    expect(changePassphrase).toHaveBeenCalledWith(forSync);
+    await expectFixed(forSync);
+  });
+
+  it('does not carry a passphrase started in setup into another view', async () => {
+    const show = (status: unknown) =>
+      act(async () =>
+        root!.render(
+          React.createElement(SyncEncryptionDialog, { status: status as typeof lockedStatus, controls: {} as SyncHandle, onClose: () => {} }),
+        ),
+      );
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await show({ ...lockedStatus, lock: 'needs-setup' });
+    await act(async () => buttons('Generate one for me')[0]!.click());
+    await show(lockedStatus); // another device finished setting up
+    await act(async () => buttons('Lost both? Start over')[0]!.click());
+    expect(buttons('Generate one for me')).toHaveLength(1);
+    expect(walkEls(fakeDoc.body, (el) => el.tagName === 'CODE')).toHaveLength(0);
+  });
+
+  it('offers a generated passphrase first, and accepts only a strong one of your own', async () => {
+    const controls = { changePassphrase: vi.fn(async () => {}) } as unknown as SyncHandle;
+    root = createRoot(fakeDoc.getElementById('root') as unknown as Element);
+    await act(async () =>
+      root!.render(React.createElement(SyncEncryptionDialog, { status: unlockedStatus, controls, onClose: () => {} })),
+    );
+    await act(async () => buttons('Change')[0]!.click());
+    const inputs = () => walkEls(fakeDoc.body, (el) => el.tagName === 'INPUT');
+    const submit = () => buttons('Change passphrase')[0]!;
+    const text = () => fakeDoc.body.textContent;
+    const phrase = () => walkEls(fakeDoc.body, (el) => el.tagName === 'CODE')[0]!.textContent;
+    expect(inputs()).toHaveLength(0);
+    expect(submit().hasAttribute('disabled')).toBe(true);
+
+    await act(async () => buttons('Generate one for me')[0]!.click());
+    const first = phrase();
+    expect(first.split('-')).toHaveLength(6);
+    expect(submit().hasAttribute('disabled')).toBe(false);
+    await act(async () => buttons('Try different words')[0]!.click());
+    expect(phrase()).not.toBe(first);
+
+    // Switching to one's own starts empty: the generated one isn't kept behind the dots.
+    await act(async () => buttons('Choose my own instead')[0]!.click());
+    expect(inputs()).toHaveLength(2);
+    expect(submit().hasAttribute('disabled')).toBe(true);
+    const type = async (value: string, confirm = value) =>
+      act(async () => {
+        reactProps(inputs()[0]!).onChange({ target: { value } });
+        reactProps(inputs()[1]!).onChange({ target: { value: confirm } });
+      });
+    for (const [value, level, advice] of [
+      ['monkey', 'Too easy to guess', 'Use at least 12 characters (6 more).'],
+      ['owl rug jam', 'Too easy to guess', 'Use at least 12 characters (1 more).'],
+      ['Michael-1987', 'Too easy to guess', 'Names, dates and swapped letters'],
+      ['dog1 dog2 dog3 dog4', 'Too easy to guess', 'These words repeat or follow a pattern.'],
+      ['purple monkey', 'Almost there', 'Add another unrelated word.'],
+    ] as const) {
+      await type(value);
+      expect(text(), value).toContain(level);
+      expect(text(), value).toContain(advice);
+      expect(submit().hasAttribute('disabled'), value).toBe(true);
+    }
+    await type('green table lamp', 'green table lamb');
+    expect(text()).toContain('The two passphrases do not match.');
+    expect(submit().hasAttribute('disabled')).toBe(true);
+    await type('green table lamp');
+    expect(text()).toContain('Strong');
+    expect(submit().hasAttribute('disabled')).toBe(false);
+  });
+
   it('D3: resets generated passphrase box and Copy button after changing passphrase', async () => {
     const controls = {
       changePassphrase: vi.fn(async () => {}),
@@ -473,8 +602,8 @@ describe('SyncEncryptionDialog regressions', () => {
       ),
     );
     await act(async () => buttons('Change')[0]!.click());
-    await act(async () => buttons('Generate a strong passphrase')[0]!.click());
-    expect(fakeDoc.body.textContent).toContain('Save it in a password manager');
+    await act(async () => buttons('Generate one for me')[0]!.click());
+    expect(fakeDoc.body.textContent).toContain('Save it now in a password manager');
     const code = walkEls(fakeDoc.body, (el) => el.tagName === 'CODE' && el.className.includes('ei-generated-text'))[0];
     expect(code).toBeDefined();
     expect(code!.textContent.length).toBeGreaterThan(10);

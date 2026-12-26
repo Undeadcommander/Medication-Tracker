@@ -230,19 +230,25 @@ export function ExportImportDialog({ data, onImport, onClose }: ExportImportDial
       {tab === 'export' && (
         <div role="tabpanel" id={`${uid}-export`} aria-labelledby={`${uid}-export-tab`} className="ei-panel">
           <p className="ei-lead">
-            Your file is encrypted on this device before it is saved, and only your passphrase can open it. Nothing is
-            sent to any server, so we cannot recover a lost passphrase.
+            Your file is encrypted on this device before it is saved, and only its passphrase can open it. Nothing is
+            sent to any server.
           </p>
           <p className="ei-summary">
             <strong>Included:</strong> {plural(data.medications.length, 'medication')} and{' '}
             {plural(data.doseLogs.length, 'dose record')}.
           </p>
 
+          <Alert kind="warning">
+            <strong>A backup has no recovery key.</strong> If you lose its passphrase, nobody can open the file. Your
+            sync recovery key doesn't work here.
+          </Alert>
+
           <form id={exportFormId} onSubmit={submitExport} className="ei-form" autoComplete="off">
             <PassphraseFields
               p={passphrase}
-              label="Passphrase"
-              hint="Without it the file cannot be opened."
+              label="Passphrase for this file"
+              hint="You'll need it to open the file."
+              busy={expBusy}
               onEdit={() => {
                 setExpDone(false);
                 setExpError(null);

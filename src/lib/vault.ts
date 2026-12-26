@@ -22,6 +22,8 @@ export interface VaultFile {
 }
 
 export const MIN_PASSPHRASE_LENGTH = 10;
+/** Anything shorter is never rated strong, whatever it's made of. */
+export const MIN_STRONG_LENGTH = 12;
 
 const KDF_ITERATIONS = 600_000;
 const MIN_ITERATIONS = 100_000;
@@ -331,12 +333,25 @@ export function generatePassphrase(words: 4 | 6 = 6): string {
 // that has loaded: `loadStrengthChecker()` rejects when it can't (offline), and callers treat that
 // as "can't check", never as "fine".
 
+export type StrengthLevel = 'easy' | 'almost' | 'strong';
+
 export interface PassphraseStrength {
+  /** zxcvbn's scale: 0 to 3 are at most 10^3, 10^6, 10^8 and 10^10 guesses, 4 is more. */
   score: 0 | 1 | 2 | 3 | 4;
-  label: string;
+  /** What the user is told. Only 'strong' is accepted for a new passphrase. */
+  level: StrengthLevel;
 }
 
-const STRENGTH_LABELS = ['Very weak', 'Weak', 'Fair', 'Strong', 'Very strong'] as const;
+/**
+ * Someone with a copy of the encrypted data can guess as fast as their hardware allows. At 600,000
+ * PBKDF2 rounds one fast graphics card tries about 18,000 a second, so scores 1, 2 and 3 last up to
+ * about a minute, 1.5 hours and 6 days. Hence only the top score counts as strong.
+ */
+const strengthOf = (score: PassphraseStrength['score']): PassphraseStrength => ({
+  score,
+  level: score === 4 ? 'strong' : score === 3 ? 'almost' : 'easy',
+});
+
 /** Only this much of a passphrase is rated (zxcvbn's cost grows with length). */
 const MAX_RATED_LENGTH = 128;
 
@@ -375,7 +390,7 @@ export async function estimatePassphraseStrength(passphrase: string): Promise<Pa
 type Zxcvbn = (password: string) => ZxcvbnResult;
 
 /** Separators people put between the words of a passphrase. */
-const TOKEN_SEPARATORS = /[\s\-_.,:;/|\\\u2010-\u2015\u00b7]+/u;
+export const TOKEN_SEPARATORS = /[\s\-_.,:;/|\\\u2010-\u2015\u00b7]+/u;
 const PATTERN_TYPES = new Set(['sequence', 'spatial', 'repeat']);
 const LEET: Record<string, string> = { '@': 'a', '4': 'a', '8': 'b', '3': 'e', '1': 'i', '0': 'o', $: 's', '5': 's', '7': 't' };
 
@@ -410,7 +425,7 @@ function isGeneratedShape(passphrase: string, tokens: string[]): boolean {
 }
 
 /**
- * zxcvbn's score, hardened against structure it doesn't see. Left alone it rates, as Very strong,
+ * zxcvbn's score, hardened against structure it doesn't see. Left alone it gives the top score to
  * things like "dog1 dog2 dog3 dog4", "apple:banana:cherry:grape" or "a1b2c3d4e5f6g7h8": it takes
  * each piece as a fresh pick, and charges any unknown 10-character string like a strong secret.
  * Each rule below can only lower the score.
@@ -418,7 +433,7 @@ function isGeneratedShape(passphrase: string, tokens: string[]): boolean {
 function createStrengthChecker(zx: Zxcvbn): StrengthChecker {
   return (input) => {
     const p = input.slice(0, MAX_RATED_LENGTH);
-    if (!p) return { score: 0, label: STRENGTH_LABELS[0] };
+    if (!p) return strengthOf(0);
     const tokens = p.split(TOKEN_SEPARATORS).filter(Boolean);
     const raw = zx(p);
     let score: number = raw.score;
@@ -453,11 +468,10 @@ function createStrengthChecker(zx: Zxcvbn): StrengthChecker {
       const leet = raw.sequence.reduce((n, m) => n + ('l33t' in m && m.l33t ? m.token.length : 0), 0);
       if (leet * 2 >= p.length) score = Math.min(score, 2);
       // 6. zxcvbn charges any run of characters it can't explain 10^length whatever it is, so every
-      //    10-character string looks strong ("Tr0ub4dor&3"). Short ones can't be better than Fair.
-      if (p.length < 12) score = Math.min(score, 2);
+      //    10-character string looks strong ("Tr0ub4dor&3"). Short ones can't be better than 2.
+      if (p.length < MIN_STRONG_LENGTH) score = Math.min(score, 2);
     }
-    const s = Math.max(0, Math.min(4, score)) as PassphraseStrength['score'];
-    return { score: s, label: STRENGTH_LABELS[s] };
+    return strengthOf(Math.max(0, Math.min(4, score)) as PassphraseStrength['score']);
   };
 }
 
