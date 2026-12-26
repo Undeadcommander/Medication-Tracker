@@ -18,7 +18,8 @@
 //    and edits not uploaded yet are kept.
 //  - The first time an account syncs on a device, local and cloud data are merged.
 //  - Anything still stored in plaintext (from before encryption), or filed in an older document
-//    layout, is moved and re-uploaded encrypted.
+//    layout, is moved and re-uploaded encrypted. Once none is left (or if there never was any),
+//    plaintext in the cloud can't be the account's own: it's refused (see encryptedOnly).
 import type { DocumentData, DocumentSnapshot, Firestore, QuerySnapshot, SnapshotMetadata, WriteBatch } from 'firebase/firestore';
 import type { AppData } from '../../shared/types';
 import { FIRESTORE_STORAGE_PREFIX, getFirebaseApp } from './auth';
@@ -32,6 +33,8 @@ import {
   decodeRemote,
   encryptLog,
   encryptMed,
+  hasPlaintext,
+  isEncryptedOnlyKeyId,
   newDecodeMemo,
   parseCryptoMeta,
   readRecoveryKey,
@@ -494,6 +497,30 @@ function writeKept(uid: string, ids: Iterable<string>): void {
   }
 }
 
+/**
+ * Whether the cloud copy made with this key can only hold encrypted items: known from the keyId, or
+ * because the server's copy was seen here with nothing unencrypted left (kept per key, on this
+ * device: a mark in the cloud could be removed by whoever can edit it). The security rules refuse
+ * new unencrypted items, so any that show up later were put there by someone else.
+ */
+const encryptedOnlyKey = (uid: string) => `medtracker.encryptedonly.${uid}`;
+function encryptedOnly(uid: string, keyId: string): boolean {
+  if (isEncryptedOnlyKeyId(keyId)) return true;
+  try {
+    return localStorage.getItem(encryptedOnlyKey(uid)) === keyId;
+  } catch {
+    return false;
+  }
+}
+function markEncryptedOnly(uid: string, keyId: string): void {
+  if (encryptedOnly(uid, keyId)) return;
+  try {
+    localStorage.setItem(encryptedOnlyKey(uid), keyId);
+  } catch {
+    /* storage unavailable: looked at again next time */
+  }
+}
+
 export async function forgetSyncState(uid: string): Promise<void> {
   try {
     localStorage.removeItem(queueKey(uid));
@@ -501,6 +528,7 @@ export async function forgetSyncState(uid: string): Promise<void> {
     localStorage.removeItem(`medtracker.synced.${uid}`);
     localStorage.removeItem(`medtracker.deleting.${uid}`);
     localStorage.removeItem(encryptionKey(uid));
+    localStorage.removeItem(encryptedOnlyKey(uid));
   } catch {
     /* storage unavailable */
   }
@@ -1232,10 +1260,14 @@ export function startSync(opts: {
     // Not merged with this device's copy before that's loaded.
     ensureDecryptCache();
     Promise.all([cacheReady, localReady()])
-      .then(() => decodeRemote(key, uid, meds, logs, decryptCache, { keyId, memo: decodeMemo }))
+      .then(() => decodeRemote(key, uid, meds, logs, decryptCache, { keyId, memo: decodeMemo, encryptedOnly: !!keyId && encryptedOnly(uid, keyId) }))
       .then((decoded) => {
         if (seq !== readSeq || stopped || dek !== key || localHidden() || ended()) return;
         void saveDecrypted(uid, decoded.cacheAdded.map(([k, v]) => [`${keyId}|${k}`, v]), decoded.cacheRemoved.map((k) => `${keyId}|${k}`)).catch(() => {});
+        // Nothing unencrypted is left on the server (writes still on their way don't count).
+        if (keyId && fromServer && !pendingWrites && !hasPlaintext(meds.map((d) => d.data), logs.map((d) => d.data))) {
+          markEncryptedOnly(uid, keyId);
+        }
         applySnapshot(decoded, fromServer, pendingWrites);
       })
       .catch(() => setData({ state: 'error', message: "Couldn't read the cloud copy." }));
@@ -1250,7 +1282,7 @@ export function startSync(opts: {
     const skipped = decoded.undecryptable - decoded.staleKey.meds.length - decoded.staleKey.logs.length;
     dataWarning =
       skipped > 0
-        ? `${plural(skipped, 'cloud item')} couldn't be decrypted (damaged, changed, or encrypted with another key) and ${skipped === 1 ? 'was' : 'were'} skipped.`
+        ? `${plural(skipped, 'cloud item')} couldn't be read safely (damaged, changed, not encrypted, or encrypted with another key) and ${skipped === 1 ? 'was' : 'were'} skipped.`
         : undefined;
     emit();
     const local = getLocal();
@@ -2055,7 +2087,16 @@ export function startSync(opts: {
       // The strength check can take a while (it's loaded on first use): look again afterwards.
       const { db, fs } = need();
       if (meta) throw new SyncCryptoError('already-set-up');
-      const bundle = await createKeyBundle(uid, passphrase);
+      // Unencrypted data from before encryption must still be taken in, so only a clear answer from
+      // the server rules it out; otherwise this device finds out once it has synced.
+      const nothingPlain = await Promise.race([
+        Promise.all((['meds', 'logs'] as const).map((c) => fs.getDocsFromServer(fs.collection(db, 'users', uid, c)))).then(
+          ([m, l]) => !hasPlaintext(m.docs.map((d) => d.data()), l.docs.map((d) => d.data())),
+          () => false,
+        ),
+        sleep(8000).then(() => false),
+      ]);
+      const bundle = await createKeyBundle(uid, passphrase, undefined, { encryptedOnly: nothingPlain });
       return {
         recoveryKey: bundle.recoveryKey,
         finish: async () => {
@@ -2125,7 +2166,8 @@ export function startSync(opts: {
       need();
       await requireStrongEnough(passphrase);
       const { db, fs } = need();
-      const bundle = await createKeyBundle(uid, passphrase);
+      // Everything in the cloud is deleted before this key is used.
+      const bundle = await createKeyBundle(uid, passphrase, undefined, { encryptedOnly: true });
       return {
         recoveryKey: bundle.recoveryKey,
         finish: async () => {

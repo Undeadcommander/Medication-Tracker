@@ -2,7 +2,7 @@
 
 Medication tracker and reminder web app: Vite + React + TypeScript, installable on iPhone, with optional Google sign-in and end-to-end encrypted sync through Firestore. Live at https://dosely-meds.pages.dev/. **People rely on it for real medication schedules, so lost data or a missed reminder is the worst bug you can ship.**
 
-Architecture, hosting settings, encryption and sync are explained in [docs/development.md](docs/development.md). Read the matching section before changing any of them, and update it when behavior changes.
+Architecture, hosting settings, encryption and sync are explained in [docs/development.md](docs/development.md). Read the matching section before changing any of them, and update it when behavior changes. Before changing encryption, sign-in, sync, notifications, server access or dependencies, read [SECURITY.md](SECURITY.md).
 
 ## Commands & Verification
 - `npm run dev` — web app on `5173` and push server on `8787`. Worktrees share these ports: for the web app alone on a free port, use `npx vite --port <port> --strictPort`.

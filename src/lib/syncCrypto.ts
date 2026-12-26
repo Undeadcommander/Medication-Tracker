@@ -392,10 +392,28 @@ export interface KeyBundle {
   recoveryKey: string;
 }
 
-/** First-time setup: a new DEK, wrapped with the passphrase and a new recovery key. */
-export async function createKeyBundle(uid: string, passphrase: string, iterations = KDF_ITERATIONS): Promise<KeyBundle> {
+/**
+ * Starts the keyId of an account whose cloud copy held nothing unencrypted when its key was made, so
+ * unencrypted items there are never the account's own. The wrapped keys are bound to the keyId, so
+ * whoever can edit the cloud copy can't take this away: unlocking would fail. ('.' never occurs in
+ * the random part, so older keyIds can't match.)
+ */
+const ENCRYPTED_ONLY_PREFIX = 'eo.';
+export const isEncryptedOnlyKeyId = (keyId: string): boolean => keyId.startsWith(ENCRYPTED_ONLY_PREFIX);
+
+/**
+ * First-time setup: a new DEK, wrapped with the passphrase and a new recovery key. `encryptedOnly`:
+ * the cloud copy is known to hold nothing unencrypted (see ENCRYPTED_ONLY_PREFIX).
+ */
+export async function createKeyBundle(
+  uid: string,
+  passphrase: string,
+  iterations = KDF_ITERATIONS,
+  { encryptedOnly = false }: { encryptedOnly?: boolean } = {},
+): Promise<KeyBundle> {
   const dek = await subtle().generateKey({ name: 'AES-GCM', length: 256 }, true, DEK_USAGES);
-  const keyId = toBase64(randomBytes(12)).replace(/[+/=]/g, (c) => (c === '+' ? '-' : c === '/' ? '_' : ''));
+  const random = toBase64(randomBytes(12)).replace(/[+/=]/g, (c) => (c === '+' ? '-' : c === '/' ? '_' : ''));
+  const keyId = encryptedOnly ? ENCRYPTED_ONLY_PREFIX + random : random;
   const pass = await passSlot(dek, uid, keyId, passphrase, iterations);
   const { recovery, recoveryBox, recoveryKey } = await recoverySlot(dek, uid, keyId);
   return { meta: { v: 1, keyId, rev: 1, pass, recovery, recoveryBox }, dek: await lockDown(dek), recoveryKey };
@@ -547,6 +565,14 @@ export function isMedTombstone(x: unknown): boolean {
   return isRecord(x) && x.deleted === true && !('ct' in x);
 }
 
+/** Whether these cloud documents hold anything unencrypted (from before encryption). */
+export function hasPlaintext(meds: unknown[], logDocs: unknown[]): boolean {
+  return (
+    meds.some((d) => !isMedTombstone(d) && !isEnvelope(d)) ||
+    logDocs.some((d) => isRecord(d) && isRecord(d.logs) && Object.values(d.logs).some((v) => !isEnvelope(v)))
+  );
+}
+
 export interface DecodedRemote {
   /** In the shape syncOps.remoteToAppData expects. */
   meds: { id: string; med: unknown }[];
@@ -554,7 +580,10 @@ export interface DecodedRemote {
   logDocs: { id: string; logs: Record<string, unknown> }[];
   /** Items still stored in plaintext (from before encryption): re-upload encrypted, then they're gone. */
   plaintext: { medIds: string[]; logs: { doc: string; id: string }[] };
-  /** Ciphertext that failed to decrypt (tampered, damaged, or another key). Skipped, not deleted. */
+  /**
+   * Items that failed to decrypt (tampered, damaged, or another key), or aren't encrypted though the
+   * account no longer has any such items (see `encryptedOnly`). Skipped, not deleted.
+   */
   undecryptable: number;
   failedIds: { meds: string[]; logs: string[] };
   /**
@@ -601,9 +630,10 @@ export async function decodeRemote(
   meds: RawDoc[],
   logs: RawDoc[],
   cache: DecryptCache = new Map(),
-  opts: { keyId?: string; memo?: DecodeMemo } = {},
+  /** `encryptedOnly`: refuse unencrypted items (added by someone else) instead of migrating them. */
+  opts: { keyId?: string; memo?: DecodeMemo; encryptedOnly?: boolean } = {},
 ): Promise<DecodedRemote> {
-  const { keyId, memo } = opts;
+  const { keyId, memo, encryptedOnly = false } = opts;
   const out: DecodedRemote = {
     meds: [],
     tombstones: [],
@@ -636,6 +666,7 @@ export async function decodeRemote(
         return { failed: true, stale: isStale(data), keys };
       }
     }
+    if (encryptedOnly) return { failed: true, keys };
     return { plaintext: true, med: isRecord(data) ? data.med : undefined, keys };
   };
 
@@ -653,6 +684,8 @@ export async function decodeRemote(
             r.failed.push(logId);
             if (isStale(value)) r.stale.push(logId);
           }
+        } else if (encryptedOnly) {
+          r.failed.push(logId);
         } else {
           r.plaintext.push(logId);
           r.logs[logId] = value;
@@ -668,7 +701,7 @@ export async function decodeRemote(
       let r = memoKey ? memo?.meds.get(memoKey) : undefined;
       if (!r) {
         r = await medResult(id, data);
-        if (memoKey && !r.failed) memo?.meds.set(memoKey, r);
+        if (memoKey && !r.failed && !r.plaintext) memo?.meds.set(memoKey, r);
       }
       r.keys.forEach((k) => seen.add(k));
       if (r.tomb) out.tombstones.push(id);
@@ -686,7 +719,7 @@ export async function decodeRemote(
       let r = memoKey ? memo?.logs.get(memoKey) : undefined;
       if (!r) {
         r = await logResult(doc, data);
-        if (memoKey && !r.failed.length) memo?.logs.set(memoKey, r);
+        if (memoKey && !r.failed.length && !r.plaintext.length) memo?.logs.set(memoKey, r);
       }
       r.keys.forEach((k) => seen.add(k));
       out.undecryptable += r.failed.length;

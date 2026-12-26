@@ -11,6 +11,8 @@ import {
   encryptLog,
   encryptMed,
   formatRecoveryKey,
+  hasPlaintext,
+  isEncryptedOnlyKeyId,
   looksLikeRecoveryKey,
   parseCryptoMeta,
   parseRecoveryKey,
@@ -235,6 +237,48 @@ describe('decodeRemote + migration', () => {
     const remote = remoteToAppData(decoded);
     expect(remote.data.medications.map((m) => m.id).sort()).toEqual(['a', 'p']);
     expect(remote.data.doseLogs.map((l) => l.id).sort()).toEqual(['1', '2']);
+  });
+
+  it('refuses unencrypted items once the account has none of its own, without dropping the local copies', async () => {
+    const { dek } = await bundleP;
+    const shard = logDocId(log('1'));
+    const enc = await encryptLog(dek, UID, shard, log('1'));
+    const docs = [{ id: 'a', data: { med: med('a', { dosage: '999 mg' }) } }, { id: 'new', data: { med: med('new') } }];
+    const logs = [{ id: shard, data: { logs: { '1': enc, fake: log('fake', { scheduledFor: '2026-02-11T14:00:00.000Z' }) } } }];
+    const memo = newDecodeMemo();
+    await decodeRemote(dek, UID, docs, logs, new Map(), { memo }); // still migrating: taken in, and not remembered as fine
+    const decoded = await decodeRemote(dek, UID, docs, logs, new Map(), { memo, encryptedOnly: true });
+    expect(decoded.meds).toEqual([]);
+    expect(decoded.plaintext).toEqual({ medIds: [], logs: [] });
+    expect(decoded.failedIds).toEqual({ meds: ['a', 'new'], logs: ['fake'] });
+    expect(decoded.undecryptable).toBe(3);
+
+    const local: AppData = { version: 1, medications: [med('a')], doseLogs: [log('1')] };
+    const r = reconcile({ remote: remoteToAppData(decoded), local, queued: [], failed: decoded.failedIds, cutoff: 0 });
+    expect(r.shown.medications).toEqual([med('a')]);
+    expect(r.shown.doseLogs.map((l) => l.id)).toEqual(['1']);
+    expect(r.removals).toEqual([]);
+  });
+
+  it('hasPlaintext sees unencrypted medications and logs, not ciphertext or deletion markers', async () => {
+    const { dek } = await bundleP;
+    const m = await encryptMed(dek, UID, med('a'));
+    const l = await encryptLog(dek, UID, '2026-02', log('1'));
+    expect(hasPlaintext([], [])).toBe(false);
+    expect(hasPlaintext([m, { v: 1, deleted: true }], [{ logs: { '1': l }, w: ['1'] }, { logs: {} }])).toBe(false);
+    expect(hasPlaintext([m, { med: med('b') }], [])).toBe(true);
+    expect(hasPlaintext([m], [{ logs: { '1': l, '2': log('2') } }])).toBe(true);
+  });
+
+  it("an encrypted-only account can't be turned back by editing its cloud settings", async () => {
+    const b = await createKeyBundle(UID, PASS, IT, { encryptedOnly: true });
+    expect(isEncryptedOnlyKeyId(b.meta.keyId)).toBe(true);
+    expect(isEncryptedOnlyKeyId((await bundleP).meta.keyId)).toBe(false);
+    const meta = parseCryptoMeta(JSON.parse(JSON.stringify(b.meta)));
+    expect((await unlockWithPassphrase(meta, UID, PASS)).extractable).toBe(false);
+    const downgraded = { ...meta, keyId: meta.keyId.slice(3) };
+    expect(await errorCode(unlockWithPassphrase(downgraded, UID, PASS))).toBe('wrong-passphrase');
+    expect(await errorCode(unlockWithRecoveryKey(downgraded, UID, b.recoveryKey))).toBe('wrong-recovery-key');
   });
 
   it('recognises leftovers encrypted with an older key', async () => {

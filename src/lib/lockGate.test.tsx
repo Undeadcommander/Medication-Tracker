@@ -1623,6 +1623,8 @@ describe('the settings alert and Retry (B)', () => {
     expect(state.metaListeners.size).toBe(1);
     expect(ref.api!.syncStatus?.lock).toBe('unlocked');
     expect(ref.api!.syncStatus?.problem).toBeUndefined();
+    // The cloud was emptied first, so nothing unencrypted is accepted under the new key.
+    expect((state.metaDocs.get(UID)!.keyId as string).startsWith('eo.')).toBe(true);
   }, 15_000);
 
   async function unlockWhileSavingKey(meanwhile: () => Promise<void>, opts: { saveFails?: boolean } = {}) {
@@ -2201,13 +2203,14 @@ describe('cross-tab deletion in the app (round 3)', () => {
     );
 
     const setItemSpy = vi.spyOn(localStorage, 'setItem');
-    // Deliver a cloud snapshot with an orphan plaintext log in its own doc (local m1 and l1 are
+    // Deliver a cloud snapshot with an orphan log in its own doc (local m1 and l1 are
     // untouched so reconcile keeps the exact same object references and skips applyRemote, while
     // tidy-ups + enqueueRefs + flush + keepRefusedLogs would run without sync's isEnded guard).
     const orphan = recentLog({ id: 'l-orphan', medId: 'm-gone' });
+    const orphanEnv = await encryptLog(state.deviceKeys.get(UID)!.key, UID, logDocId(orphan), orphan);
     await act(async () =>
       logsNext!({
-        docChanges: () => [{ type: 'added', doc: { id: logDocId(orphan), data: () => ({ logs: { [orphan.id]: orphan } }) } }],
+        docChanges: () => [{ type: 'added', doc: { id: logDocId(orphan), data: () => ({ logs: { [orphan.id]: orphanEnv } }) } }],
         metadata: { fromCache: false, hasPendingWrites: false },
       }),
     );
@@ -2245,6 +2248,31 @@ describe('cross-tab deletion in the app (round 3)', () => {
 
     await expect(finishPromise).rejects.toMatchObject({ code: 'not-ready' });
     expect(state.deviceKeys.has(UID)).toBe(false);
+  });
+
+  it.each([
+    ['nothing in the cloud', async () => ({ docs: [] }), true],
+    ['only a medication from before encryption', async (c: { path: string }) => ({ docs: c.path.endsWith('/meds') ? [{ data: () => ({ med: sampleMed() }) }] : [] }), false],
+    ['only a dose from before encryption', async (c: { path: string }) => ({ docs: c.path.endsWith('/logs') ? [{ data: () => ({ logs: { l1: recentLog() } }) }] : [] }), false],
+    ['an error from the server', async () => Promise.reject(new Error('unavailable')), false],
+    ['no answer from the server', () => new Promise(() => {}), false],
+  ])('setting up marks the account encrypted-only just when the server shows nothing unencrypted: %s', async (_name, docs, expected) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const ref = await mountStoreNow();
+    await until(() => ref.api?.syncStatus?.lock === 'needs-setup');
+    const fs = await import('firebase/firestore');
+    const real = vi.mocked(fs.getDocsFromServer).getMockImplementation()!;
+    vi.mocked(fs.getDocsFromServer).mockImplementation(docs as never);
+    try {
+      const preparing = ref.api!.syncControls!.prepareSetup('zebra quartz ninja velvet tomato');
+      await until(() => vi.mocked(fs.getDocsFromServer).mock.calls.length >= 2);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(8100)));
+      const prepared = await preparing;
+      await act(async () => prepared.finish());
+    } finally {
+      vi.mocked(fs.getDocsFromServer).mockImplementation(real);
+    }
+    expect((state.metaDocs.get(UID)!.keyId as string).startsWith('eo.')).toBe(expected);
   });
 
   it('Issue 11: prepareSetup stopped before finish is called rejects and does not keep the device key', async () => {

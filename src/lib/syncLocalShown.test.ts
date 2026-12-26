@@ -433,3 +433,130 @@ describe('offline edits in an open tab wait for the server copy before uploading
     }
   });
 });
+
+describe('unencrypted items in the cloud', () => {
+  const MARK = `medtracker.encryptedonly.${UID}`;
+  const taken = (id: string, over: Partial<DoseLog> = {}): DoseLog => {
+    const at = new Date(Date.now() - 3_600_000).toISOString();
+    return { id, medId: 'm1', scheduledFor: at, status: 'taken', loggedAt: at, ...over };
+  };
+
+  async function start(initial: AppData) {
+    const sync = await import('./sync');
+    const s = { local: initial, status: null as import('./sync').SyncStatus | null };
+    const handle = sync.startSync({ uid: UID, getLocal: () => s.local, applyRemote: (d) => void (s.local = d), onStatus: (x) => void (s.status = x) });
+    const settle = async () => {
+      await vi.advanceTimersByTimeAsync(200);
+      await flushAsync(6);
+    };
+    await vi.advanceTimersByTimeAsync(100);
+    await until(() => s.status?.cloudLoaded === true);
+    await settle();
+    return { sync, s, handle, settle };
+  }
+  const add = (id: string, data: unknown) => [{ type: 'added', doc: { id, data: () => data } }];
+  const empty: AppData = { version: 1, medications: [], doseLogs: [] };
+
+  it('takes in data from before encryption and uploads it encrypted; refuses any that shows up afterwards', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await encryptedAccount([], []);
+    state.medDocs.get(UID)!.set('m1', { med: sampleMed(), updatedAt: '2026-01-01T00:00:00.000Z' });
+    await rememberKey();
+    const commits = await recordCommits();
+    const { s, handle, settle } = await start(empty);
+    try {
+      expect(s.local.medications.map((m) => m.name)).toEqual(['Lisinopril']);
+      await until(() => commits.some((c) => c.path.endsWith('meds/m1')));
+      const env = commits.find((c) => c.path.endsWith('meds/m1'))!.data;
+      expect(((await decryptMed(bundle.dek, UID, 'm1', env)) as Medication).name).toBe('Lisinopril');
+      expect(state.storage.has(MARK)).toBe(false); // the server still had it unencrypted
+
+      // Our own write shows up before the server has it: that doesn't count yet.
+      for (const l of state.medListeners.get(UID)!) l({ docChanges: () => add('m1', env), metadata: { fromCache: false, hasPendingWrites: true } });
+      await settle();
+      expect(state.storage.has(MARK)).toBe(false);
+
+      deliver('meds', false, add('m1', env));
+      await settle();
+      expect(state.storage.get(MARK)).toBe(bundle.meta.keyId);
+
+      // Someone with access to the database overwrites the medication and adds a dose.
+      commits.length = 0;
+      const fake = taken('fake');
+      deliver('meds', false, add('m1', { med: sampleMed({ dosage: '999 mg', updatedAt: '2030-01-01T00:00:00.000Z' }) }));
+      deliver('logs', false, add(logDocId(fake), { logs: { fake } }));
+      await settle();
+      expect(s.local.medications.map((m) => m.dosage)).toEqual(['10 mg']);
+      expect(s.local.doseLogs).toEqual([]);
+      expect(JSON.stringify(s.status)).toContain('2 cloud items');
+      expect(commits).toEqual([]);
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it("is not settled by Firestore's offline cache, and signing out forgets it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const med = sampleMed();
+    await encryptedAccount([med], []);
+    await rememberKey();
+    state.storage.set(`medtracker.synced.${UID}`, '1');
+    await recordCommits();
+    const { sync, handle, settle } = await start({ ...empty, medications: [med] });
+    try {
+      expect(state.storage.get(MARK)).toBe(bundle.meta.keyId);
+      state.storage.delete(MARK);
+      deliver('meds', true);
+      await settle();
+      expect(state.storage.has(MARK)).toBe(false);
+      deliver('meds', false);
+      await settle();
+      expect(state.storage.has(MARK)).toBe(true);
+    } finally {
+      handle.stop();
+    }
+    await sync.forgetSyncState(UID);
+    expect(state.storage.has(MARK)).toBe(false);
+  });
+
+  it('a new device on an encrypted-only account refuses them from its first sync', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const usual = bundle;
+    bundle = await createKeyBundle(UID, PASS, 100_000, { encryptedOnly: true });
+    try {
+      await encryptedAccount([sampleMed()], []);
+      const fake = taken('fake');
+      state.medDocs.get(UID)!.set('m2', { med: sampleMed({ id: 'm2', name: 'Injected' }) });
+      state.logDocs.get(UID)!.set(logDocId(fake), { logs: { fake } });
+      await rememberKey();
+      const commits = await recordCommits();
+      const { s, handle } = await start(empty);
+      try {
+        expect(s.local.medications.map((m) => m.id)).toEqual(['m1']);
+        expect(s.local.doseLogs).toEqual([]);
+        expect(JSON.stringify(s.status)).toContain('2 cloud items');
+        expect(commits).toEqual([]);
+        expect(state.storage.has(MARK)).toBe(false);
+      } finally {
+        handle.stop();
+      }
+    } finally {
+      bundle = usual;
+    }
+  });
+
+  it("a mark for an earlier key doesn't refuse data under the current one", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await encryptedAccount([], []);
+    state.medDocs.get(UID)!.set('m1', { med: sampleMed() });
+    await rememberKey();
+    state.storage.set(MARK, 'some-older-key');
+    await recordCommits();
+    const { s, handle } = await start(empty);
+    try {
+      expect(s.local.medications.map((m) => m.id)).toEqual(['m1']);
+    } finally {
+      handle.stop();
+    }
+  });
+});

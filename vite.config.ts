@@ -8,6 +8,7 @@ import react from '@vitejs/plugin-react';
 // Explicit extension and import attributes keep this config loadable by Vite's native config loader.
 import { renderHeaders } from './scripts/cloudflareHeaders.ts';
 import { buildVersion } from './scripts/buildVersion.ts';
+import { noMissingAssets } from './scripts/missingAssets.ts';
 import { startupSizeLimit } from './scripts/startupSize.ts';
 import firebaseConfig from './src/firebase-config.json' with { type: 'json' };
 
@@ -78,6 +79,11 @@ function instantStartupPlugin(): Plugin {
         });
         htmlAsset.source = html;
         for (const f of inlinedFiles) delete bundle[f];
+        // Lazy chunks that share code with the entry list its stylesheet to preload. It's inlined and
+        // gone: the 404 would make the app reload itself (e.g. on the first tap on Google sign-in).
+        for (const item of Object.values(bundle)) {
+          if (item.type === 'chunk') for (const f of inlinedFiles) item.viteMetadata?.importedCss.delete(f);
+        }
       }
 
       // Build the precache manifest for the service worker.
@@ -150,7 +156,7 @@ function instantStartupPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), instantStartupPlugin(), buildVersion(), startupSizeLimit(112)],
+  plugins: [react(), instantStartupPlugin(), buildVersion(), startupSizeLimit(112), noMissingAssets()],
   // Firebase/Firestore is a lazily loaded chunk (~580 kB, signed-in users only), and so is the passphrase
   // strength checker (zxcvbn and its dictionaries, ~1.7 MB, fetched only when a passphrase is chosen).
   build: { chunkSizeWarningLimit: 1800 },
