@@ -4,13 +4,24 @@ import worker from '../src/index';
 import { storeStub } from '../src/stub';
 import {
   BATCH_SIZE,
+  DAILY_PUSHES,
   DAILY_PUSHES_UNPROVEN,
+  DEVICE_RESERVE,
+  DEVICE_UNITS,
+  ESTABLISHED_MS,
+  ESTABLISHED_POOL_UNITS,
   HEARTBEAT_MS,
   IP_LIMITS,
   IP_WINDOW_MS,
   MAX_DEVICES,
+  MAX_NEW_ROWS,
+  NEW_DELIVERY_CEILING,
+  NEW_IP_UNITS,
+  NEW_POOL_UNITS,
+  POOL_RESERVE,
   PROTECT_MS,
   PUSH_CONCURRENCY,
+  READS_PER_UNIT,
   RETRY_MS,
   STALE_MS,
   TEST_BUCKET_SIZE,
@@ -1681,6 +1692,554 @@ describe('alarm writes', () => {
     await apiJson('push/reminders', { deviceId: id, reminders: list });
     expect(spies.set).not.toHaveBeenCalled();
     expect(spies.del).not.toHaveBeenCalled();
+  });
+});
+
+describe('daily database budget', () => {
+  const DAY = 86_400_000;
+  /** `n` reminders far enough apart not to be due, all different for each `shift`. */
+  const list = (n: number, shift = 0) => Array.from({ length: n }, (_, i) => reminder('m', T0 + DAY + i * 60_000 + shift));
+  const from = (ip: string) => ({ headers: { 'CF-Connecting-IP': ip } });
+  const sync = (id: string, reminders: unknown[], ip?: string) =>
+    apiJson('push/reminders', { deviceId: id, reminders }, ip ? from(ip) : undefined);
+
+  async function establish(id: string, createdAt = T0 - ESTABLISHED_MS) {
+    await subscribe(id, await makeSubscriber());
+    await runInDurableObject(stub(), (_i, state) => {
+      state.storage.sql.exec('UPDATE devices SET created_at = ?, last_ok = ? WHERE device_id = ?', createdAt, T0 - 1000, id);
+    });
+  }
+
+  /** Sets what a pool has used today, as saved, and restarts the in-memory state. */
+  async function setUsed(pool: 'new' | 'established', units: number, now = Date.now()) {
+    await runInDurableObject(stub(), (instance, state) => {
+      const day = Math.floor(now / DAY);
+      state.storage.sql.exec('INSERT OR REPLACE INTO meta (key, num, at) VALUES (?, ?, ?)', `units_${pool}`, units, day);
+      instance.resetRateLimits();
+    });
+  }
+
+  const used = () =>
+    runInDurableObject(stub(), (instance) => {
+      const b = (instance as unknown as { budgetState: { pools: { new: number; established: number } } | null }).budgetState;
+      return b ? { ...b.pools } : { new: 0, established: 0 };
+    });
+
+  /** Counts what SQLite and the alarm really cost from here on, from the cursors' own counters. */
+  async function meter() {
+    const cursors: Array<{ rowsRead: number; rowsWritten: number }> = [];
+    let alarms = 0;
+    await runInDurableObject(stub(), (instance, state) => {
+      const real = state.storage.sql;
+      (instance as unknown as { sql: unknown }).sql = {
+        exec: (q: string, ...args: SqlStorageValue[]) => {
+          const c = real.exec(q, ...args);
+          cursors.push(c);
+          return c;
+        },
+      };
+      const setAlarm = state.storage.setAlarm.bind(state.storage);
+      vi.spyOn(state.storage, 'setAlarm').mockImplementation((...a) => {
+        alarms++;
+        return setAlarm(...a);
+      });
+    });
+    return {
+      total: () =>
+        runInDurableObject(stub(), () => ({
+          read: cursors.reduce((n, c) => n + c.rowsRead, 0),
+          written: alarms + cursors.reduce((n, c) => n + c.rowsWritten, 0),
+        })),
+      stop: () =>
+        runInDurableObject(stub(), (instance, state) => {
+          (instance as unknown as { sql: unknown }).sql = state.storage.sql;
+        }),
+    };
+  }
+
+  it('one address with rotating devices stops at its budget, and the budget covers the real cost', async () => {
+    const sub = await makeSubscriber();
+    const m = await meter();
+    const statuses: number[] = [];
+    for (let d = 0; d < 3; d++) {
+      const id = deviceId();
+      await apiJson('push/subscribe', { deviceId: id, subscription: sub.json }, from('203.0.113.1'));
+      for (let i = 0; i < 4; i++) statuses.push((await sync(id, list(1000, i * 1000), '203.0.113.1')).status);
+    }
+    const real = await m.total();
+    await m.stop();
+    expect(statuses.slice(0, 3)).toEqual([200, 200, 200]);
+    expect(statuses.slice(3)).toEqual(new Array(9).fill(429));
+    const spent = (await used()).new;
+    expect(spent).toBeLessThanOrEqual(NEW_IP_UNITS);
+    expect(real.written).toBeGreaterThan(9000);
+    expect(real.written).toBeLessThanOrEqual(spent);
+  });
+
+  it('a flood of new devices from many addresses stops at the new-device pool; established ones still work', async () => {
+    const mine = deviceId();
+    await establish(mine);
+    expect((await sync(mine, list(100), '198.51.100.1')).status).toBe(200);
+    const sub = await makeSubscriber();
+    const m = await meter();
+    const last: number[] = [];
+    for (let d = 0; d < 6; d++) {
+      const ip = `203.0.113.${d + 1}`;
+      const id = deviceId();
+      await apiJson('push/subscribe', { deviceId: id, subscription: sub.json }, from(ip));
+      last.push((await sync(id, list(3000), ip)).status);
+    }
+    const real = await m.total();
+    await m.stop();
+    expect(last).toEqual([200, 200, 429, 429, 429, 429]);
+    expect(real.written).toBeLessThanOrEqual(NEW_POOL_UNITS);
+
+    await setUsed('new', NEW_POOL_UNITS + POOL_RESERVE);
+    expect(await apiJson('push/subscribe', { deviceId: deviceId(), subscription: sub.json })).toEqual({
+      status: 429,
+      data: { error: 'daily limit reached' },
+    });
+    // The established device can re-register, sync, snooze, and still gets its reminder.
+    await subscribe(mine, await makeSubscriber());
+    const at = T0 + 60_000;
+    expect((await sync(mine, [reminder('m', at)], '198.51.100.1')).status).toBe(200);
+    expect((await apiJson('push/snooze', { deviceId: mine, reminder: reminder('m', T0), minutes: 5 })).status).toBe(200);
+    setNow(at);
+    await fireAlarm();
+    expect(sent).toHaveLength(1);
+  });
+
+  it('a full 3000-reminder first sync fits, and so does an ordinary day of edits', async () => {
+    const full = deviceId();
+    await subscribe(full, await makeSubscriber());
+    expect((await sync(full, list(3000), '203.0.113.9')).status).toBe(200);
+    // New phone: adding medications one by one, then changing times, about 240 reminders in the end.
+    const phone = deviceId();
+    await subscribe(phone, await makeSubscriber());
+    for (let i = 1; i <= 8; i++) expect((await sync(phone, list(30 * i), '203.0.113.10')).status).toBe(200);
+    for (let i = 1; i <= 8; i++) expect((await sync(phone, list(240, i * 1000), '203.0.113.10')).status).toBe(200);
+  });
+
+  it('a refused sync changes nothing, and what is queued is still delivered', async () => {
+    const id = deviceId();
+    await establish(id);
+    const at = T0 + 60_000;
+    expect((await sync(id, [reminder('m', at)])).status).toBe(200);
+    await setUsed('established', ESTABLISHED_POOL_UNITS - 10);
+    expect(await sync(id, list(100))).toEqual({ status: 429, data: { error: 'daily limit reached' } });
+    expect((await queued(id)).map((r) => r.at)).toEqual([at]);
+    // A small change still gets through on the reserve, until that is gone too.
+    expect((await sync(id, [reminder('m', at), ...list(5)])).status).toBe(200);
+    await setUsed('established', ESTABLISHED_POOL_UNITS + POOL_RESERVE);
+    expect((await sync(id, [reminder('m', at)])).status).toBe(429);
+    setNow(at);
+    await fireAlarm();
+    expect(sent).toHaveLength(1);
+    expect((await queued(id)).every((r) => r.at > at)).toBe(true);
+  });
+
+  it.each(['new', 'established'] as const)('clearing the queue and unsubscribing always work (%s device)', async (pool) => {
+    const limit = (pool === 'new' ? NEW_POOL_UNITS : ESTABLISHED_POOL_UNITS) + POOL_RESERVE;
+    const id = deviceId();
+    if (pool === 'new') await subscribe(id, await makeSubscriber());
+    else await establish(id);
+    const fill = () => sync(id, list(3), '203.0.113.1');
+    await fill();
+    await setUsed(pool, limit);
+    // What locking or signing out sends (stopAccountReminders).
+    const empty = { deviceId: id, reminders: [], dismissed: [], activeMedIds: [] };
+    expect(await apiJson('push/reminders', empty, from('203.0.113.1'))).toEqual({ status: 200, data: { ok: true, count: 0 } });
+    expect(await queued(id)).toEqual([]);
+    expect(await alarmTime()).toBeNull();
+    await setUsed(pool, 0);
+    await fill();
+    // Over the device's and address's own limits as well.
+    await runInDurableObject(stub(), (instance) => {
+      const b = (instance as unknown as { budgetState: { devices: Map<string, number>; ips: Map<string, number> } }).budgetState;
+      b.devices.set(id, DEVICE_UNITS * 2);
+      b.ips.set('203.0.113.1', NEW_IP_UNITS * 2);
+    });
+    expect((await sync(id, list(2), '203.0.113.1')).status).toBe(429);
+    expect((await apiJson('push/reminders', empty, from('203.0.113.1'))).status).toBe(200);
+    expect(await queued(id)).toEqual([]);
+    await setUsed(pool, limit);
+    expect((await apiJson('push/unsubscribe', { deviceId: id })).status).toBe(200);
+  });
+
+  it('a delivery that ends after midnight UTC leaves the new day\'s budget alone', async () => {
+    const midnight = T0 + 16 * 3_600_000;
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    await sync(id, [reminder('m', midnight - 1000)]);
+    const other = deviceId();
+    await subscribe(other, await makeSubscriber());
+    setNow(midnight - 500);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const sending = new Promise<void>((resolve) => (started = resolve));
+    vi.mocked(globalThis.fetch).mockImplementation(async () => {
+      started();
+      await gate;
+      return new Response(null, { status: 201 });
+    });
+    await runInDurableObject(stub(), async (instance) => {
+      const run = instance.tick();
+      await sending;
+      setNow(midnight + 500);
+      await instance.setReminders({ deviceId: other, reminders: list(100, 16 * 3_600_000) });
+      release();
+      await run;
+    });
+    await runInDurableObject(stub(), (instance) => instance.resetRateLimits());
+    await sync(other, list(100, 16 * 3_600_000));
+    expect((await used()).new).toBeGreaterThanOrEqual(400);
+  });
+
+  it('caps what new devices can store over several days, so it cannot all be deleted at once', async () => {
+    const mine = deviceId();
+    await establish(mine, T0 - 10 * DAY);
+    await sync(mine, list(200));
+    const small = deviceId();
+    await subscribe(small, await makeSubscriber());
+    await sync(small, list(20, 7));
+    const fakes: string[] = [];
+    for (let day = 0; day < 3; day++) {
+      setNow(T0 + day * 1000); // same clock day; the budget is reset instead, so nothing comes due
+      for (let i = 0; i < 2; i++) {
+        await setUsed('new', 0);
+        const id = deviceId();
+        fakes.push(id);
+        await subscribe(id, await makeSubscriber());
+        expect((await sync(id, list(3000))).status).toBe(200);
+      }
+    }
+    const rows = await runInDurableObject(stub(), (_i, state) =>
+      state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM reminders WHERE device_id != ?', mine).one().n,
+    );
+    expect(rows).toBeLessThanOrEqual(MAX_NEW_ROWS);
+    expect(await queued(mine)).toHaveLength(200);
+    expect(await queued(small)).toHaveLength(20); // the largest queues went first
+    expect(await queued(fakes[5])).toHaveLength(3000);
+  });
+
+  it('does not delete a huge backlog from before the limits in one go', async () => {
+    const old = Array.from({ length: 5 }, () => deviceId());
+    for (const id of old) await subscribe(id, await makeSubscriber());
+    await runInDurableObject(stub(), (_i, state) => {
+      for (const id of old) {
+        state.storage.sql.exec(
+          `WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000)
+           INSERT INTO reminders (device_id, id, med_id, at, due_at) SELECT ?, 'm@' || i, 'm', ? + i, ? + i FROM c`,
+          id,
+          T0 + DAY,
+          T0 + DAY,
+        );
+      }
+    });
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const m = await meter();
+    for (let i = 0; i < 3; i++) expect((await sync(id, list(1))).status).toBe(429);
+    const real = await m.total();
+    await m.stop();
+    expect(real.written).toBeLessThan(20);
+    expect(await queued(old[0])).toHaveLength(3000);
+    expect((await apiJson('push/reminders', { deviceId: old[0], reminders: [] })).status).toBe(200);
+  });
+
+  it('refuses rather than dropping new devices that already receive pushes', async () => {
+    const ids = [deviceId(), deviceId(), deviceId()];
+    for (const id of ids) {
+      await setUsed('new', 0);
+      await establish(id, T0 - DAY);
+      expect((await sync(id, list(3000))).status).toBe(200);
+    }
+    await setUsed('new', 0);
+    const next = deviceId();
+    await subscribe(next, await makeSubscriber());
+    expect((await sync(next, list(2000))).status).toBe(429);
+    expect((await sync(next, list(300))).status).toBe(200);
+    for (const id of ids) expect(await queued(id)).toHaveLength(3000);
+  });
+
+  it('limits each device on its own, established or not', async () => {
+    const id = deviceId();
+    await establish(id);
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) statuses.push((await sync(id, list(1000, i * 1000))).status);
+    expect(statuses).toEqual([200, 200, 200, 429, 429]);
+    expect((await used()).established).toBeLessThanOrEqual(DEVICE_UNITS + DEVICE_RESERVE);
+  });
+
+  it('only a device with a delivery and an age of ESTABLISHED_MS uses the established pool', async () => {
+    const young = deviceId();
+    await establish(young, T0 - ESTABLISHED_MS + 1);
+    const unproven = deviceId();
+    await subscribe(unproven, await makeSubscriber());
+    await runInDurableObject(stub(), (_i, state) => {
+      state.storage.sql.exec('UPDATE devices SET created_at = ? WHERE device_id = ?', T0 - 10 * ESTABLISHED_MS, unproven);
+    });
+    await sync(young, list(10));
+    await sync(unproven, list(10));
+    expect((await used()).established).toBe(0);
+    expect((await used()).new).toBeGreaterThan(80);
+  });
+
+  it('survives a restart of the object, and starts again at midnight UTC', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    await sync(id, list(100));
+    const before = (await used()).new;
+    await runInDurableObject(stub(), (instance) => instance.resetRateLimits());
+    await sync(id, list(100)); // no change, but loads the budget again
+    const after = (await used()).new;
+    expect(after).toBeGreaterThan(before);
+    await setUsed('new', NEW_POOL_UNITS + POOL_RESERVE);
+    expect((await sync(id, list(5))).status).toBe(429);
+    setNow(T0 + 16 * 3_600_000 - 1);
+    expect((await sync(id, list(5))).status).toBe(429);
+    setNow(T0 + 16 * 3_600_000);
+    expect((await sync(id, list(5))).status).toBe(200);
+    expect((await used()).new).toBeLessThan(50);
+  });
+
+  it('counts everything when the object restarts between small requests', async () => {
+    const id = deviceId();
+    const m = await meter();
+    await subscribe(id, await makeSubscriber());
+    for (let i = 0; i < 10; i++) {
+      await runInDurableObject(stub(), (instance) => instance.resetRateLimits());
+      await sync(id, list(5, i * 1000));
+    }
+    const real = await m.total();
+    await m.stop();
+    await runInDurableObject(stub(), (instance) => instance.resetRateLimits());
+    await sync(id, list(5, 9000));
+    expect(real.written).toBeGreaterThan(150);
+    expect((await used()).new).toBeGreaterThanOrEqual(real.written);
+  });
+
+  it('clearing an empty queue again and again reads next to nothing, whatever was delivered', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    await runInDurableObject(stub(), (_i, state) => {
+      for (let i = 0; i < 200; i++) state.storage.sql.exec('INSERT INTO sent (device_id, id, at) VALUES (?, ?, ?)', id, `m@${i}`, T0);
+    });
+    await sync(id, [reminder('m', T0 + 60_000)]);
+    await apiJson('push/snooze', { deviceId: id, reminder: reminder('m', T0), minutes: 5 });
+    const clear = () => apiJson('push/reminders', { deviceId: id, reminders: [] });
+    expect(await clear()).toEqual({ status: 200, data: { ok: true, count: 0 } });
+    expect(await queued(id)).toEqual([]);
+    const m = await meter();
+    for (let i = 0; i < 5; i++) await clear();
+    const real = await m.total();
+    await m.stop();
+    expect(real.read).toBeLessThanOrEqual(10);
+    expect(real.written).toBe(0);
+  });
+
+  it('queues each dose once, in its earliest reminder, so a delivery cannot rewrite many rows', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const at = T0 + 60_000;
+    const shared = Array.from({ length: 19 }, (_, i) => ({ medId: `s${i}`, at: at + 1000 }));
+    const groups = Array.from({ length: 50 }, (_, i) => ({ ...reminder(`a${i}`, at + i), doses: [{ medId: `a${i}`, at: at + i }, ...shared] }));
+    // Sent latest first, and with one shared dose on its own as well.
+    await sync(id, [reminder('s0', at + 1000), ...groups.reverse()]);
+    const rows = await runInDurableObject(stub(), (_i, state) =>
+      state.storage.sql.exec<{ id: string; doses: string | null }>('SELECT id, doses FROM reminders ORDER BY at').toArray(),
+    );
+    expect(rows).toHaveLength(50);
+    expect(JSON.parse(rows[0].doses!)).toHaveLength(20);
+    expect(rows.slice(1).every((r) => r.doses === null)).toBe(true);
+    const before = (await used()).new;
+    const m = await meter();
+    setNow(at + 2000);
+    await fireAlarm();
+    const real = await m.total();
+    await m.stop();
+    expect(sent).toHaveLength(BATCH_SIZE);
+    expect(real.written).toBeLessThanOrEqual((await used()).new - before);
+    expect(real.written).toBeLessThan(150);
+  });
+
+  it('stops a new device in the middle of a run at the ceiling', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const at = T0 + 60_000;
+    await sync(id, Array.from({ length: 10 }, (_, i) => reminder(`m${i}`, at)));
+    await setUsed('new', NEW_DELIVERY_CEILING - 10);
+    setNow(at);
+    while (await fireAlarm()) {
+      /* until nothing is queued */
+    }
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.length).toBeLessThan(5);
+    expect((await used()).new).toBeLessThan(NEW_DELIVERY_CEILING + 20);
+  });
+
+  it('a snooze that is refused, or replaces another, never drops a device', async () => {
+    const other = deviceId();
+    const others = [deviceId(), deviceId()];
+    const full = deviceId();
+    for (const [id, n] of [[other, 1000], [others[0], 3000], [others[1], 3000], [full, 2999]] as const) {
+      await setUsed('new', 0);
+      await subscribe(id, await makeSubscriber());
+      expect((await sync(id, list(n))).status).toBe(200);
+    }
+    await setUsed('new', 0);
+    const snooze = (med: string) => apiJson('push/snooze', { deviceId: full, reminder: reminder(med, T0), minutes: 5 });
+    expect((await snooze('a')).status).toBe(200); // 10,000 stored now
+    setNow(T0 + 1000);
+    expect((await snooze('a')).status).toBe(200); // replaces it
+    expect(await snooze('b')).toEqual({ status: 400, data: { error: 'too many reminders' } });
+    expect(await queued(full)).toHaveLength(3000);
+    expect(await queued(other)).toHaveLength(1000);
+    for (const id of others) expect(await queued(id)).toHaveLength(3000);
+  });
+
+  it('repeating an unchanged sync is charged for the rows it reads', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    await sync(id, list(2000));
+    const before = (await used()).new;
+    const m = await meter();
+    for (let i = 0; i < 5; i++) await sync(id, list(2000));
+    const real = await m.total();
+    await m.stop();
+    expect(real.read).toBeGreaterThanOrEqual(10_000);
+    expect((await used()).new - before).toBeGreaterThanOrEqual((5 * 2000) / READS_PER_UNIT);
+  });
+
+  it.each([
+    ['delivered', 201],
+    ['failing', 503],
+  ])('covers the real cost of %s pushes, groups included', async (_name, status) => {
+    pushStatus = () => status;
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const at = T0 + 60_000;
+    const doses = Array.from({ length: 20 }, (_, i) => ({ medId: `g${i}`, at }));
+    const singles = Array.from({ length: 5 }, (_, i) => reminder(`s${i}`, at + 1));
+    await sync(id, [{ ...reminder('g0', at), doses }, ...singles, ...list(500)]);
+    const before = (await used()).new;
+    const m = await meter();
+    setNow(at + 1000);
+    await fireAlarm();
+    const real = await m.total();
+    await m.stop();
+    expect(sent).toHaveLength(6);
+    expect(real.written).toBeLessThanOrEqual((await used()).new - before);
+    expect(real.read).toBeLessThan(400); // not the 500 reminders that aren't due, for every push
+  });
+
+  it('at the ceiling, new devices stop being sent to and established ones do not', async () => {
+    const mine = deviceId();
+    const fake = deviceId();
+    await establish(mine);
+    await subscribe(fake, await makeSubscriber());
+    const at = T0 + 60_000;
+    await sync(mine, [reminder('mine', at)]);
+    await sync(fake, [reminder('fake', at), reminder('later', at + DAY)]);
+    await setUsed('new', NEW_DELIVERY_CEILING);
+    setNow(at);
+    await fireAlarm();
+    expect(sent).toHaveLength(1);
+    expect(await queued(mine)).toEqual([]);
+    expect((await queued(fake)).map((r) => r.id)).toEqual([`later@${at + DAY}`]);
+  });
+
+  it('new devices still get their reminders once the pool is used up for requests', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const at = T0 + 60_000;
+    await sync(id, [reminder('m', at)]);
+    await setUsed('new', NEW_POOL_UNITS + POOL_RESERVE);
+    setNow(at);
+    await fireAlarm();
+    expect(sent).toHaveLength(1);
+  });
+
+  it('a whole backlog is worked off within its budget, reading a few rows per device each run', async () => {
+    const at = T0 + 60_000;
+    for (let d = 0; d < 3; d++) {
+      const id = deviceId();
+      await subscribe(id, await makeSubscriber());
+      await sync(id, Array.from({ length: 1000 }, (_, i) => reminder(`m${i}`, at)));
+    }
+    setNow(at);
+    const before = (await used()).new;
+    const m = await meter();
+    await fireAlarm();
+    expect((await m.total()).read).toBeLessThan(500 + BATCH_SIZE * 1010); // stripDelivered reads the due rows
+    let runs = 1;
+    while (await fireAlarm()) runs++;
+    const real = await m.total();
+    await m.stop();
+    expect(sent).toHaveLength(3 * DAILY_PUSHES); // proven after the first one
+    expect(runs).toBeLessThan(45);
+    const spent = (await used()).new - before;
+    // Dropping what is over the daily push cap was paid for when it was stored.
+    expect(real.written).toBeLessThanOrEqual(spent + 3000);
+    expect(real.read).toBeLessThanOrEqual((spent + 3000) * READS_PER_UNIT);
+  });
+
+  it('drops a reminder that went stale between retries without sending it', async () => {
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    const at = T0 + 60_000;
+    await sync(id, [reminder('m', at)]);
+    const now = at + STALE_MS + 1000;
+    await runInDurableObject(stub(), (_i, state) => {
+      state.storage.sql.exec('UPDATE reminders SET due_at = ?, tries = 5', now - 500);
+    });
+    setNow(now);
+    await fireAlarm();
+    expect(sent).toHaveLength(0);
+    expect(await queued(id)).toEqual([]);
+  });
+
+  it('registering with every device slot taken is charged for what it reads', async () => {
+    const sub = await makeSubscriber();
+    await runInDurableObject(stub(), (_i, state) => {
+      for (let i = 0; i < MAX_DEVICES; i++) {
+        state.storage.sql.exec(
+          'INSERT INTO devices (device_id, endpoint, p256dh, auth, rev, updated_at, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+          `full_${String(i).padStart(3, '0')}_xxxxxxxxxxxxxx`,
+          sub.endpoint,
+          sub.json.keys.p256dh,
+          sub.json.keys.auth,
+          T0 - i,
+          T0 - i,
+        );
+      }
+    });
+    const m = await meter();
+    await subscribe(deviceId(), sub);
+    const real = await m.total();
+    await m.stop();
+    expect(real.written + real.read / READS_PER_UNIT).toBeLessThanOrEqual((await used()).new);
+  });
+
+  it('health does not count the devices on every call', async () => {
+    await subscribe(deviceId(), await makeSubscriber());
+    expect((await apiJson('health')).data.devices).toBe(1);
+    const m = await meter();
+    for (let i = 0; i < 5; i++) expect((await apiJson('health')).data.devices).toBe(1);
+    expect((await m.total()).read).toBe(0);
+    await m.stop();
+    const id = deviceId();
+    await subscribe(id, await makeSubscriber());
+    expect((await apiJson('health')).data.devices).toBe(2);
+    // Removing a device that isn't there changes nothing, so nothing is counted again.
+    const again = await meter();
+    await apiJson('push/unsubscribe', { deviceId: deviceId() });
+    expect((await apiJson('health')).data.devices).toBe(2);
+    expect((await again.total()).read).toBeLessThanOrEqual(1);
+    await again.stop();
+    await apiJson('push/unsubscribe', { deviceId: id });
+    expect((await apiJson('health')).data.devices).toBe(1);
   });
 });
 

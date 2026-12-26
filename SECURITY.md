@@ -28,7 +28,7 @@ close and reopen it to get the latest version.
 | Someone gets a backup file | Backups are encrypted with their own passphrase. Very weak passphrases are refused. |
 | Someone sees a notification | The text is generic and never names a medication. |
 | The reminder server is breached | It stores push subscriptions, reminder times and random medication IDs. It never receives names, doses or accounts. |
-| The reminder server is abused | It sends only to known push services, and limits request size, requests per address and pushes per device. |
+| The reminder server is abused | It sends only to known push services, and limits request size, requests per address, pushes per device and daily database use. New devices have a separate, smaller share, which makes it much harder to stop other people's reminders. |
 | Malicious code runs in the page | The [Content-Security-Policy](public/_headers) allows scripts only from this site and Google's sign-in loader, and other sites can't embed Dosely in a frame. |
 
 ## What Dosely can't protect
@@ -53,6 +53,9 @@ close and reopen it to get the latest version.
   A device that accepts one uploads it again encrypted, so the account's other devices then trust it too.
 - **Lookups.** The medication name you type goes to public NLM and FDA services, which also see your
   IP address.
+- **A determined flood of the reminder server.** It runs on a free plan with daily limits. Enough traffic, or
+  many devices registered days ahead, could still stop push reminders until midnight UTC. Dosely
+  still shows reminders while it's open.
 - **The self-hosted Node server** (`npm start`). It lacks the hosted reminder server's rate limits and
   push service allowlist, and doesn't send the Content-Security-Policy. Don't put it on the public
   internet as it is.

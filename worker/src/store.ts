@@ -37,6 +37,7 @@ export interface Env {
   EXTRA_PUSH_ORIGINS?: string;
 }
 
+const DAY_MS = 86_400_000;
 /** Same as server/index.ts: a reminder more than 15 minutes late is dropped, not sent. */
 export const STALE_MS = 15 * 60_000;
 /** First retry after a failed send (push service 4xx/5xx/network), like the old 20 s tick... */
@@ -71,13 +72,67 @@ export const DAILY_PUSHES_UNPROVEN = 20;
 export const IP_WINDOW_MS = 10 * 60_000;
 export const IP_LIMITS = { subscribe: 10, test: 6, write: 120 } as const;
 const MAX_IP_KEYS = 5_000;
+/**
+ * Daily database budgets. The free plan allows 100,000 rows written and 5,000,000 rows read per UTC
+ * day; past that the object can't start until midnight UTC, so every device's reminders would stop.
+ * One unit is one row written or READS_PER_UNIT rows read. The API is unauthenticated, so devices
+ * that aren't established (see ESTABLISHED_MS) share a pool of their own and can't use up the other
+ * one. Both pools leave room for delivering what is already queued.
+ */
+export const READS_PER_UNIT = 50;
+/** Requests from new devices, all together. */
+export const NEW_POOL_UNITS = 30_000;
+/** Requests from established devices, all together. */
+export const ESTABLISHED_POOL_UNITS = 30_000;
+/** Deliveries to new devices count towards their pool too, and stop here; established ones never stop. */
+export const NEW_DELIVERY_CEILING = 40_000;
+/**
+ * Reminders stored for new devices, all together. Deleting a reminder is a row written too, perhaps
+ * on a later day than it was paid for: this bounds what could be piled up and deleted in one day.
+ */
+export const MAX_NEW_ROWS = 10_000;
+/** Any one device, and all new devices behind one address (in memory; the pools are persisted). */
+export const DEVICE_UNITS = 15_000;
+export const NEW_IP_UNITS = 15_000;
+/**
+ * Kept back in every budget for changes of at most SMALL_UNITS (logging a dose, a snooze, editing one
+ * medication), so a used-up budget refuses large rewrites first.
+ */
+export const POOL_RESERVE = 3_000;
+export const DEVICE_RESERVE = 1_000;
+export const SMALL_UNITS = 250;
+/** A device counts as established once it has received a push and was registered this long ago. */
+export const ESTABLISHED_MS = 3 * DAY_MS;
+/** A stored reminder: 3 rows (the table and two indexes), and 1 to delete it later. */
+export const REMINDER_UNITS = 4;
+/** A dose remembered as sent: 2 rows (the table and its index), and up to 2 to forget it later. */
+const SENT_UNITS = 4;
+/** Rescheduling a reminder: the row, and its old and new entry in both indexes. */
+const RETRY_UNITS = 5;
+/** What a changing request also writes: the device row and the alarm. */
+const REQUEST_UNITS = 2;
+/** A new device's row and its index, and the same again when it is removed. */
+const REGISTER_UNITS = 4;
+/** A test push: its bucket, and two updates of the device row. */
+const TEST_UNITS = 3;
+/** Saving the budget itself. */
+const SAVE_UNITS = 1;
 /** The cron watchdog re-arms an alarm that is missing or this overdue. */
 export const ALARM_OVERDUE_MS = 2 * 60_000;
 /** Alarm delay after an error, or while push is misconfigured. */
 const BACKOFF_MS = 60_000;
-const DAY_MS = 86_400_000;
 
 type IpClass = keyof typeof IP_LIMITS;
+type Pool = 'new' | 'established';
+
+/** Units used this UTC day. */
+interface Budget {
+  day: number;
+  /** Saved in `meta`. */
+  pools: Record<Pool, number>;
+  devices: Map<string, number>;
+  ips: Map<string, number>;
+}
 
 export interface ReminderRow {
   device_id: string;
@@ -99,6 +154,7 @@ interface DueRow extends ReminderRow {
   p256dh: string;
   auth: string;
   rev: number;
+  created_at: number;
   last_ok: number | null;
   day: number;
   day_sends: number;
@@ -111,6 +167,7 @@ interface DeviceRow {
   auth: string;
   expiration: number | null;
   updated_at: number;
+  created_at: number;
   last_ok: number | null;
   last_test: number | null;
   [key: string]: SqlStorageValue;
@@ -210,6 +267,20 @@ async function runPool<T>(items: T[], limit: number, fn: (item: T) => Promise<vo
   await Promise.allSettled(lanes);
 }
 
+const poolOf = (d: { created_at: number; last_ok: number | null }, now: number): Pool =>
+  d.last_ok !== null && now - d.created_at >= ESTABLISHED_MS ? 'established' : 'new';
+
+/** Adds to a counter in `map`, forgetting the oldest counters when it is full. */
+function addTo(map: Map<string, number>, key: string, units: number): void {
+  const total = (map.get(key) ?? 0) + units;
+  map.delete(key);
+  for (const k of map.keys()) {
+    if (map.size < MAX_IP_KEYS) break;
+    map.delete(k);
+  }
+  map.set(key, total);
+}
+
 const retryDelay = (tries: number) => Math.min(RETRY_MS * 2 ** Math.min(tries, 10), MAX_RETRY_MS);
 
 const ROUTE_CLASS: Record<string, IpClass> = {
@@ -221,7 +292,7 @@ const ROUTE_CLASS: Record<string, IpClass> = {
 };
 
 const DUE_COLUMNS = `r.device_id, r.id, r.med_id, r.at, r.doses, r.snoozed, r.orig_id, r.orig_at, r.due_at, r.tries,
-  d.endpoint, d.p256dh, d.auth, d.rev, d.last_ok, d.day, d.day_sends`;
+  d.endpoint, d.p256dh, d.auth, d.rev, d.created_at, d.last_ok, d.day, d.day_sends`;
 
 export class PushStore extends DurableObject<Env> {
   private sql: SqlStorage;
@@ -232,6 +303,11 @@ export class PushStore extends DurableObject<Env> {
   private extraOrigins: Set<string>;
   /** Per-IP request counts. In memory: a flood keeps the object alive, and losing it only resets limits. */
   private ipHits = new Map<string, { n: number; start: number }>();
+  private budgetState: Budget | null = null;
+  /** For /api/health, which anyone can call at any rate: counting reads every device row. */
+  private deviceCount: number | null = null;
+  /** At least the number of reminders stored for new devices (counted again when it matters). */
+  private newRows: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -317,7 +393,7 @@ export class PushStore extends DurableObject<Env> {
     const path = new URL(request.url).pathname;
     const method = request.method;
     if (method === 'GET' && path === '/api/health') {
-      const devices = this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices').one().n;
+      const devices = (this.deviceCount ??= this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices').one().n);
       const v = await this.vapid();
       const time = new Date().toISOString();
       return v.ok
@@ -331,13 +407,13 @@ export class PushStore extends DurableObject<Env> {
       const body = await readJson(request, bodyLimitFor(path));
       switch (path) {
         case '/api/push/subscribe':
-          return json(await this.subscribe(body));
+          return json(await this.subscribe(body, ip));
         case '/api/push/unsubscribe':
           return json(await this.unsubscribe(body));
         case '/api/push/reminders':
-          return json(await this.setReminders(body));
+          return json(await this.setReminders(body, ip));
         case '/api/push/snooze':
-          return json(await this.snooze(body));
+          return json(await this.snooze(body, ip));
         case '/api/push/test':
           return json(await this.test(body));
       }
@@ -366,9 +442,80 @@ export class PushStore extends DurableObject<Env> {
     return entry.n <= IP_LIMITS[kind];
   }
 
-  /** Test hook: forget per-IP counts. */
+  /** Test hook: forget everything counted in memory (as when the object restarts). */
   resetRateLimits(): void {
     this.ipHits.clear();
+    this.budgetState = null;
+    this.deviceCount = null;
+    this.newRows = null;
+  }
+
+  // ---------- daily database budget ----------
+
+  private budget(now: number): Budget {
+    const day = Math.floor(now / DAY_MS);
+    // Never back to an earlier day: work that started before midnight UTC counts towards the new one.
+    if (this.budgetState && this.budgetState.day >= day) return this.budgetState;
+    const load = (pool: Pool) =>
+      this.sql.exec<{ num: number }>('SELECT num FROM meta WHERE key = ? AND at = ?', `units_${pool}`, day).toArray()[0]?.num ?? 0;
+    this.budgetState = { day, pools: { new: load('new'), established: load('established') }, devices: new Map(), ips: new Map() };
+    return this.budgetState;
+  }
+
+  /** Refuses (429) work that would take the device, its address or its pool past today's budget. */
+  private requireBudget(pool: Pool, deviceId: string, ip: string | null, units: number, now: number): void {
+    const b = this.budget(now);
+    const small = units <= SMALL_UNITS;
+    const own = small ? DEVICE_RESERVE : 0;
+    const over =
+      b.pools[pool] + units > (pool === 'new' ? NEW_POOL_UNITS : ESTABLISHED_POOL_UNITS) + (small ? POOL_RESERVE : 0) ||
+      (b.devices.get(deviceId) ?? 0) + units > DEVICE_UNITS + own ||
+      (pool === 'new' && ip !== null && (b.ips.get(ipKey(ip)) ?? 0) + units > NEW_IP_UNITS + own);
+    if (!over) return;
+    console.warn(`[push] ${deviceId.slice(0, 6)}… refused: over today's database budget (${pool} devices have used ${Math.round(b.pools[pool])}).`);
+    throw new HttpError(429, 'daily limit reached');
+  }
+
+  /** Saved every time: an idle object can be evicted within seconds, and must not forget what was used. */
+  private charge(pool: Pool, deviceId: string, ip: string | null, cost: number, now: number): void {
+    const b = this.budget(now);
+    const units = cost + SAVE_UNITS;
+    b.pools[pool] += units;
+    addTo(b.devices, deviceId, units);
+    if (pool === 'new' && ip !== null) addTo(b.ips, ipKey(ip), units);
+    this.sql.exec('INSERT OR REPLACE INTO meta (key, num, at) VALUES (?, ?, ?)', `units_${pool}`, b.pools[pool], b.day);
+  }
+
+  /**
+   * Keeps new devices' stored reminders within MAX_NEW_ROWS when one of them adds `adding`. Over it,
+   * devices that never received a push are dropped, largest queue first (their app registers again on
+   * its next sync); if that isn't enough, the sync is refused.
+   */
+  private makeRoom(deviceId: string, ip: string | null, adding: number, now: number): void {
+    if (this.newRows === null || this.newRows + adding > MAX_NEW_ROWS) {
+      const cursor = this.sql.exec<{ device_id: string; last_ok: number | null; n: number }>(
+        `SELECT d.device_id, d.last_ok, (SELECT COUNT(*) FROM reminders r WHERE r.device_id = d.device_id) AS n
+         FROM devices d WHERE d.last_ok IS NULL OR d.created_at > ?`,
+        now - ESTABLISHED_MS,
+      );
+      const queues = cursor.toArray();
+      this.charge('new', deviceId, ip, cursor.rowsRead / READS_PER_UNIT, now);
+      let total = queues.reduce((sum, q) => sum + q.n, 0);
+      const victims = queues.filter((q) => q.last_ok === null && q.n > 0 && q.device_id !== deviceId).sort((a, b) => a.n - b.n);
+      const droppable = victims.reduce((sum, q) => sum + q.n, 0);
+      this.newRows = total;
+      // Already over it (only possible with rows stored before this limit existed): refuse, because
+      // dropping the whole excess at once could use up the day's quota. It shrinks as reminders pass.
+      if (total > MAX_NEW_ROWS || total - droppable + adding > MAX_NEW_ROWS) throw new HttpError(429, 'daily limit reached');
+      while (total + adding > MAX_NEW_ROWS) {
+        const victim = victims.pop()!;
+        console.warn(`[push] too many reminders stored for new devices; evicting ${victim.device_id.slice(0, 6)}… (never delivered).`);
+        this.dropDevice(victim.device_id);
+        total -= victim.n;
+      }
+      this.newRows = total;
+    }
+    this.newRows += adding;
   }
 
   /**
@@ -391,7 +538,7 @@ export class PushStore extends DurableObject<Env> {
     return (
       this.sql
         .exec<DeviceRow>(
-          'SELECT rev, endpoint, p256dh, auth, expiration, updated_at, last_ok, last_test FROM devices WHERE device_id = ?',
+          'SELECT rev, endpoint, p256dh, auth, expiration, updated_at, created_at, last_ok, last_test FROM devices WHERE device_id = ?',
           deviceId,
         )
         .toArray()[0] ?? null
@@ -411,7 +558,8 @@ export class PushStore extends DurableObject<Env> {
 
   private dropDevice(deviceId: string): void {
     this.ctx.storage.transactionSync(() => {
-      this.sql.exec('DELETE FROM devices WHERE device_id = ?', deviceId);
+      const gone = this.sql.exec('DELETE FROM devices WHERE device_id = ?', deviceId);
+      if (gone.rowsWritten) this.deviceCount = null;
       this.sql.exec('DELETE FROM reminders WHERE device_id = ?', deviceId);
       this.sql.exec('DELETE FROM sent WHERE device_id = ?', deviceId);
     });
@@ -435,7 +583,7 @@ export class PushStore extends DurableObject<Env> {
     this.dropDevice(victim.device_id);
   }
 
-  async subscribe(raw: unknown) {
+  async subscribe(raw: unknown, ip: string | null = null) {
     const body = asObject(raw);
     const deviceId = parseDeviceId(body.deviceId);
     const sub = parseSubscription(body.subscription, this.extraOrigins);
@@ -457,13 +605,21 @@ export class PushStore extends DurableObject<Env> {
       return { ok: true };
     }
     let evicted = false;
+    // An established device is never refused here: without its rotated subscription it would stop
+    // getting reminders.
+    const pool = existing ? poolOf(existing, now) : 'new';
+    if (pool === 'new') this.requireBudget(pool, deviceId, ip, REGISTER_UNITS, now);
     if (!existing) {
       const n = this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices').one().n;
       if (n >= MAX_DEVICES) {
+        // Reads every device a few times over, whether or not one can be evicted.
+        this.charge(pool, deviceId, ip, (4 * n) / READS_PER_UNIT, now);
         this.evictForNewDevice(now);
         evicted = true;
       }
     }
+    this.charge(pool, deviceId, ip, REGISTER_UNITS, now);
+    if (!existing) this.deviceCount = null;
     // Existing reminders are kept (same as server/index.ts); `rev` changes so an in-flight send
     // to the old subscription can't remove the new one.
     this.sql.exec(
@@ -491,7 +647,7 @@ export class PushStore extends DurableObject<Env> {
     return { ok: true };
   }
 
-  async setReminders(raw: unknown) {
+  async setReminders(raw: unknown, ip: string | null = null) {
     const body = asObject(raw);
     const deviceId = parseDeviceId(body.deviceId);
     if (!Array.isArray(body.reminders)) return bad('reminders must be an array');
@@ -509,21 +665,32 @@ export class PushStore extends DurableObject<Env> {
     const device = this.requireDevice(deviceId);
     const parsed = body.reminders.map(parseReminder);
     const now = Date.now();
-    const sent = new Set(
-      this.sql
-        .exec<{ id: string }>('SELECT id FROM sent WHERE device_id = ? AND at >= ?', deviceId, now - SENT_TTL_MS)
-        .toArray()
-        .map((r) => r.id),
+    const pool = poolOf(device, now);
+    if (!parsed.length && !activeMedIds?.length) {
+      // Nothing to remind about (locked, signed out, no reminders left): clear the queue, snoozes
+      // included. Always allowed. It touches only rows it deletes, which were paid for when stored.
+      const cleared = this.sql.exec('DELETE FROM reminders WHERE device_id = ?', deviceId).rowsWritten > 0;
+      if (cleared || now - device.updated_at >= HEARTBEAT_MS) {
+        this.sql.exec('UPDATE devices SET updated_at = ? WHERE device_id = ?', now, deviceId);
+      }
+      if (cleared) await this.rearm();
+      return { ok: true, count: 0 };
+    }
+    // Refused before reading anything once over budget.
+    this.requireBudget(pool, deviceId, ip, 1, now);
+    const sentRows = this.sql.exec<{ id: string }>(
+      'SELECT id FROM sent WHERE device_id = ? AND at >= ?',
+      deviceId,
+      now - SENT_TTL_MS,
     );
-    const existing = new Map(
-      this.sql
-        .exec<ReminderRow>(
-          'SELECT device_id, id, med_id, at, doses, snoozed, orig_id, orig_at FROM reminders WHERE device_id = ?',
-          deviceId,
-        )
-        .toArray()
-        .map((r) => [r.id, r]),
+    const sent = new Set(sentRows.toArray().map((r) => r.id));
+    const storedRows = this.sql.exec<ReminderRow>(
+      'SELECT device_id, id, med_id, at, doses, snoozed, orig_id, orig_at FROM reminders WHERE device_id = ?',
+      deviceId,
     );
+    const existing = new Map(storedRows.toArray().map((r) => [r.id, r]));
+    // Charged even if the request is refused below: the rows have been read.
+    this.charge(pool, deviceId, ip, (sentRows.rowsRead + storedRows.rowsRead) / READS_PER_UNIT, now);
 
     const row = (medId: string, at: number, id: string, doses: PushDose[] | null): ReminderRow => ({
       device_id: deviceId,
@@ -537,17 +704,25 @@ export class PushStore extends DurableObject<Env> {
     });
     const seen = new Set<string>();
     const next: ReminderRow[] = [];
+    // Each dose is queued once, in the earliest reminder that has it (the app never sends it twice).
+    // Otherwise delivering it could mean rewriting every other row it is in.
+    const placed = new Set<string>();
+    const unplaced = (d: PushDose) => {
+      const id = doseId(d.medId, d.at);
+      return !placed.has(id) && Boolean(placed.add(id));
+    };
+    parsed.sort((a, b) => a.at - b.at);
     for (const r of parsed) {
       // Row ids are always the anchor dose's id (what the app sends): "sent", "dismissed" and
       // stripDelivered all work on dose ids, so a client's own id or anchor is not trusted.
       let out: ReminderRow | null;
       if (!r.doses) {
         const id = doseId(r.medId, r.at);
-        out = r.at <= now || sent.has(id) ? null : row(r.medId, r.at, id, null);
+        out = r.at <= now || sent.has(id) || !unplaced(r) ? null : row(r.medId, r.at, id, null);
       } else {
         // A group never re-notifies a dose already delivered (e.g. in an earlier, larger group):
         // those doses leave it, and what is left fires at its earliest remaining dose.
-        const left = r.doses.filter((d) => d.at > now && !sent.has(doseId(d.medId, d.at)));
+        const left = r.doses.filter((d) => d.at > now && !sent.has(doseId(d.medId, d.at)) && unplaced(d));
         const first = left[0];
         out = first ? row(first.medId, first.at, doseId(first.medId, first.at), left) : null;
       }
@@ -595,25 +770,33 @@ export class PushStore extends DurableObject<Env> {
 
     // Write only the difference: a typical sync changes a handful of rows, not all of them.
     const keepIds = new Set(final.map((r) => r.id));
-    let changed = false;
+    const removed = [...existing.keys()].filter((id) => !keepIds.has(id));
+    const upserts = final.filter((r) => {
+      const old = existing.get(r.id);
+      // The same row keeps its due_at and tries (e.g. a pending retry).
+      return !(
+        old &&
+        old.med_id === r.med_id &&
+        old.at === r.at &&
+        old.doses === r.doses &&
+        old.snoozed === r.snoozed &&
+        old.orig_id === r.orig_id &&
+        old.orig_at === r.orig_at
+      );
+    });
+    const changed = removed.length > 0 || upserts.length > 0;
+    if (changed) {
+      // Removing a row was paid for when it was stored. All or nothing: a refused sync leaves the
+      // stored queue as it was, and the app uses its own reminders until a later sync succeeds.
+      const units = upserts.length * REMINDER_UNITS + REQUEST_UNITS;
+      if (upserts.length) this.requireBudget(pool, deviceId, ip, units, now);
+      const added = final.length - existing.size;
+      if (added > 0 && pool === 'new') this.makeRoom(deviceId, ip, added, now);
+      this.charge(pool, deviceId, ip, units, now);
+    }
     this.ctx.storage.transactionSync(() => {
-      for (const id of existing.keys()) {
-        if (keepIds.has(id)) continue;
-        this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND id = ?', deviceId, id);
-        changed = true;
-      }
-      for (const r of final) {
-        const old = existing.get(r.id);
-        const same =
-          old &&
-          old.med_id === r.med_id &&
-          old.at === r.at &&
-          old.doses === r.doses &&
-          old.snoozed === r.snoozed &&
-          old.orig_id === r.orig_id &&
-          old.orig_at === r.orig_at;
-        if (same) continue; // keeps its due_at and tries (e.g. a pending retry)
-        changed = true;
+      for (const id of removed) this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND id = ?', deviceId, id);
+      for (const r of upserts) {
         this.sql.exec(
           `INSERT OR REPLACE INTO reminders (device_id, id, med_id, at, doses, snoozed, orig_id, orig_at, due_at, tries)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
@@ -637,20 +820,31 @@ export class PushStore extends DurableObject<Env> {
     return { ok: true, count: final.length };
   }
 
-  async snooze(raw: unknown) {
+  async snooze(raw: unknown, ip: string | null = null) {
     const body = asObject(raw);
     const deviceId = parseDeviceId(body.deviceId);
     const reminder = parseReminder(body.reminder);
     const minutes = Number(body.minutes);
     if (!Number.isFinite(minutes) || minutes < 1 || minutes > 120) return bad('minutes must be between 1 and 120');
-    this.requireDevice(deviceId);
+    const device = this.requireDevice(deviceId);
     const now = Date.now();
+    const pool = poolOf(device, now);
+    this.requireBudget(pool, deviceId, ip, REMINDER_UNITS + REQUEST_UNITS, now);
     const at = now + Math.round(minutes * 60_000);
+    // One pending snooze per original reminder (for a group: the whole group): this one replaces it.
+    const counted = this.sql.exec<{ n: number; same: number | null }>(
+      'SELECT COUNT(*) AS n, SUM(snoozed = 1 AND orig_id = ?) AS same FROM reminders WHERE device_id = ?',
+      reminder.id,
+      deviceId,
+    );
+    const { n, same } = counted.one();
+    // Twice the reads: the DELETE below looks through the same rows.
+    this.charge(pool, deviceId, ip, REMINDER_UNITS + REQUEST_UNITS + (2 * counted.rowsRead) / READS_PER_UNIT, now);
+    const added = same ? 0 : 1;
+    if (n + added > MAX_REMINDERS) return bad('too many reminders');
+    if (added && pool === 'new') this.makeRoom(deviceId, ip, added, now);
     this.ctx.storage.transactionSync(() => {
-      // One pending snooze per original reminder (for a group: the whole group).
       this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND snoozed = 1 AND orig_id = ?', deviceId, reminder.id);
-      const n = this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM reminders WHERE device_id = ?', deviceId).one().n;
-      if (n >= MAX_REMINDERS) bad('too many reminders');
       this.sql.exec(
         `INSERT OR REPLACE INTO reminders (device_id, id, med_id, at, doses, snoozed, orig_id, orig_at, due_at, tries)
          VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0)`,
@@ -678,6 +872,7 @@ export class PushStore extends DurableObject<Env> {
     if (device.last_test !== null && now - device.last_test < TEST_COOLDOWN_MS) throw new HttpError(429, 'slow down');
     if (!this.takeTestToken(now)) throw new HttpError(429, 'slow down');
     this.sql.exec('UPDATE devices SET last_test = ? WHERE device_id = ?', now, deviceId);
+    this.charge(poolOf(device, now), deviceId, null, TEST_UNITS, now); // bounded by the shared bucket
     const result = await this.push(
       v.signer,
       deviceId,
@@ -758,30 +953,42 @@ export class PushStore extends DurableObject<Env> {
   /**
    * Due reminders for one run (at most BATCH_SIZE). Normally just the earliest ones. With a
    * backlog, devices take turns (each one's earliest first, devices that have received pushes
-   * before new ones), so one device with thousands of due reminders can't starve the others.
+   * before new ones), so one device with thousands of due reminders can't starve the others. Only
+   * each device's first few are read, not the whole backlog.
    */
-  private selectDue(now: number): DueRow[] {
-    const head = this.sql
-      .exec<DueRow>(
+  private selectDue(now: number): { due: DueRow[]; read: number } {
+    const headRows = this.sql.exec<DueRow>(
+      `SELECT ${DUE_COLUMNS} FROM reminders r JOIN devices d ON d.device_id = r.device_id
+       WHERE r.due_at <= ? ORDER BY r.due_at, r.device_id LIMIT ?`,
+      now,
+      BATCH_SIZE + 1,
+    );
+    const head = headRows.toArray();
+    let read = headRows.rowsRead;
+    if (head.length <= BATCH_SIZE) return { due: head, read };
+    // One indexed query per device: a single windowed query reads every due row.
+    const ids = this.sql.exec<{ device_id: string }>('SELECT device_id FROM devices').toArray();
+    read += ids.length;
+    const ranked = ids.flatMap(({ device_id }) => {
+      const rows = this.sql.exec<DueRow>(
         `SELECT ${DUE_COLUMNS} FROM reminders r JOIN devices d ON d.device_id = r.device_id
-         WHERE r.due_at <= ? ORDER BY r.due_at, r.device_id LIMIT ?`,
-        now,
-        BATCH_SIZE + 1,
-      )
-      .toArray();
-    if (head.length <= BATCH_SIZE) return head;
-    return this.sql
-      .exec<DueRow>(
-        `SELECT * FROM (
-           SELECT ${DUE_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY r.device_id ORDER BY r.due_at, r.id) - 1 AS rn
-           FROM reminders r JOIN devices d ON d.device_id = r.device_id
-           WHERE r.due_at <= ?
-         ) WHERE rn < ? ORDER BY rn, (last_ok IS NOT NULL) DESC, due_at, device_id, id LIMIT ?`,
+         WHERE r.device_id = ? AND r.due_at <= ? ORDER BY r.due_at, r.id LIMIT ?`,
+        device_id,
         now,
         BATCH_SIZE,
-        BATCH_SIZE,
-      )
-      .toArray();
+      );
+      const list = rows.toArray().map((row, rank) => ({ row, rank }));
+      read += rows.rowsRead;
+      return list;
+    });
+    ranked.sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        Number(b.row.last_ok !== null) - Number(a.row.last_ok !== null) ||
+        a.row.due_at - b.row.due_at ||
+        (a.row.device_id < b.row.device_id ? -1 : 1),
+    );
+    return { due: ranked.slice(0, BATCH_SIZE).map((x) => x.row), read };
   }
 
   /**
@@ -790,12 +997,19 @@ export class PushStore extends DurableObject<Env> {
    * a transaction. A row holding a dose is anchored at or before it, so only rows up to the latest
    * delivered dose are read.
    */
-  private stripDelivered(deviceId: string, delivered: Array<PushDose & { id: string }>): void {
+  private stripDelivered(deviceId: string, delivered: Array<PushDose & { id: string }>): { read: number; written: number } {
     const done = new Set(delivered.map((m) => m.id));
     const hi = Math.max(...delivered.map((m) => m.at));
-    const rows = this.sql
-      .exec<ReminderRow>('SELECT * FROM reminders WHERE device_id = ? AND snoozed = 0 AND at <= ?', deviceId, hi)
-      .toArray();
+    // due_at is `at`, or for a retry at most MAX_RETRY_MS from when it was set: bounding it too keeps
+    // this on the index instead of reading the device's whole queue for every push.
+    const cursor = this.sql.exec<ReminderRow>(
+      'SELECT * FROM reminders WHERE device_id = ? AND snoozed = 0 AND at <= ? AND due_at <= ?',
+      deviceId,
+      hi,
+      Math.max(hi, Date.now() + MAX_RETRY_MS),
+    );
+    const rows = cursor.toArray();
+    let written = 0;
     for (const row of rows) {
       const members = membersOf(row);
       const left = members.filter((m) => !done.has(m.id));
@@ -803,6 +1017,7 @@ export class PushStore extends DurableObject<Env> {
       this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND id = ?', deviceId, row.id);
       const first = left[0];
       if (!first) continue;
+      written += REMINDER_UNITS;
       this.sql.exec(
         `INSERT OR REPLACE INTO reminders (device_id, id, med_id, at, doses, snoozed, orig_id, orig_at, due_at, tries)
          VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, ?, 0)`,
@@ -814,10 +1029,11 @@ export class PushStore extends DurableObject<Env> {
         first.at,
       );
     }
+    return { read: cursor.rowsRead, written };
   }
 
   /** Sends one device's share of a run, in order, stopping if the subscription is gone. */
-  private async sendForDevice(signer: VapidSigner, rows: DueRow[], now: number): Promise<void> {
+  private async sendForDevice(signer: VapidSigner, rows: DueRow[], now: number, share: number): Promise<void> {
     const d = rows[0];
     const deviceId = d.device_id;
     const today = Math.floor(now / DAY_MS);
@@ -829,10 +1045,22 @@ export class PushStore extends DurableObject<Env> {
       this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND due_at <= ?', deviceId, now);
       return;
     }
+    const pool = poolOf(d, now);
+    if (pool === 'new' && this.budget(now).pools.new >= NEW_DELIVERY_CEILING) {
+      // Something is flooding the server with new devices: keep what is left for established ones.
+      console.warn(`[push] ${deviceId.slice(0, 6)}… new devices reached today's database budget; dropping its due reminders.`);
+      this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND due_at <= ?', deviceId, now);
+      return;
+    }
     let attempts = 0;
     let lastOk: number | null = null;
+    // Counted as it goes and charged at the end, so accounting can't come between a push and
+    // recording it. Starts with the device row and the alarm.
+    let units = REQUEST_UNITS + share;
     for (const snap of rows) {
-      if (used + attempts >= cap) break; // the rest stay due; the next run drops them
+      // Over a limit now: the rest stay due, and the next run drops them.
+      if (used + attempts >= cap) break;
+      if (pool === 'new' && this.budget(now).pools.new + units >= NEW_DELIVERY_CEILING) break;
       // `rows` is a snapshot, and every push is awaited: a request (or this loop's own
       // stripDelivered) may have changed things since. Unsubscribed or re-subscribed: stop, and the
       // next run sends what is left to the current subscription.
@@ -847,6 +1075,10 @@ export class PushStore extends DurableObject<Env> {
         )
         .toArray()[0];
       if (!cur || cur.due_at > now) continue;
+      if (cur.at < now - STALE_MS) {
+        this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND id = ?', deviceId, cur.id);
+        continue;
+      }
       const r: DueRow = { ...snap, ...cur };
       attempts++;
       const target = { endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth } };
@@ -871,10 +1103,12 @@ export class PushStore extends DurableObject<Env> {
           }
           // A sync that ran while the push was in flight couldn't see these doses as sent yet, so it
           // may have re-queued them in a regrouped row (e.g. the group's later dose on its own).
-          this.stripDelivered(deviceId, delivered);
+          const strip = this.stripDelivered(deviceId, delivered);
+          units += delivered.length * SENT_UNITS + strip.written + strip.read / READS_PER_UNIT;
         });
       } else if (result === 'gone') {
         this.dropDevice(deviceId);
+        this.charge(pool, deviceId, null, units, Date.now());
         return; // skip the device's other reminders
       } else if (result === 'drop') {
         this.sql.exec('DELETE FROM reminders WHERE device_id = ? AND id = ?', deviceId, r.id);
@@ -887,6 +1121,7 @@ export class PushStore extends DurableObject<Env> {
           r.id,
           now,
         );
+        units += RETRY_UNITS;
       }
     }
     this.sql.exec(
@@ -897,6 +1132,7 @@ export class PushStore extends DurableObject<Env> {
       deviceId,
       d.rev,
     );
+    this.charge(pool, deviceId, null, units, Date.now());
   }
 
   /** Sends up to BATCH_SIZE due reminders, then re-arms for the rest. */
@@ -908,25 +1144,28 @@ export class PushStore extends DurableObject<Env> {
     try {
       const now = Date.now();
       this.sql.exec('DELETE FROM sent WHERE at < ?', now - SENT_TTL_MS);
-      // Stale reminders are dropped, not sent (due_at >= at, so this range stays on the index).
-      this.sql.exec('DELETE FROM reminders WHERE due_at <= ? AND at < ?', now, now - STALE_MS);
+      // Stale reminders are dropped, not sent. due_at is never before `at`, so these all are, and
+      // only they are read; one that went stale between retries is dropped in sendForDevice.
+      this.sql.exec('DELETE FROM reminders WHERE due_at < ?', now - STALE_MS);
       const v = await this.vapid();
       if (!v.ok) {
         // Misconfigured (logged once): send nothing, drop nothing, check again later.
         backoff = BACKOFF_MS;
         return;
       }
-      const due = this.selectDue(now);
+      const { due, read } = this.selectDue(now);
       const byDevice = new Map<string, DueRow[]>();
       for (const r of due) {
         const list = byDevice.get(r.device_id);
         if (list) list.push(r);
         else byDevice.set(r.device_id, [r]);
       }
+      // Each device in the run is charged its share of finding what was due.
+      const share = byDevice.size ? read / byDevice.size / READS_PER_UNIT : 0;
       // Devices in parallel (bounded), each device's own reminders in order.
       await runPool([...byDevice.values()], PUSH_CONCURRENCY, async (rows) => {
         try {
-          await this.sendForDevice(v.signer, rows, now);
+          await this.sendForDevice(v.signer, rows, now, share);
         } catch (err) {
           console.error('[push] send error:', err);
           backoff = BACKOFF_MS;
